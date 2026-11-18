@@ -86,18 +86,11 @@ If no issues are marked in `*Jira Issues*', emit a message and do nothing.
 
 ;;; Generated autoloads from agent-shell-nono.el
 
-(autoload 'agent-shell-nono-select-profile "agent-shell-nono"
-"Select nono profile NAME for future agent buffers.
-Existing agent buffers keep their selected profile.  Use Customize to
-persist the default across Emacs restarts.
-
-(fn NAME)" t)
 (autoload 'agent-shell-nono-command-prefix "agent-shell-nono"
-"Return a nono launch prefix for agent BUFFER, with optional systemd limits.
-Local Linux sessions get a private tmpfs /tmp when bubblewrap is available.
-Use the buffer's directory as nono's WORKDIR.  Remote processes are left
-unwrapped.  Missing nono/profiles are errors when sandboxing is enabled.
-Nono validates and enforces the selected JSON policy in either case.
+"Return the nono launch prefix for agent BUFFER.
+Generates the session profile, applies nono-enforced resource limits
+(Linux), and wraps the command with `nono run'.  Remote processes are
+left unwrapped.  A missing nono binary is an error.
 
 (fn BUFFER)")
 (defvar agent-shell-nono-mode nil
@@ -109,7 +102,7 @@ either customize it (see the info node `Easy Customization')
 or call the function `agent-shell-nono-mode'.")
 (custom-autoload 'agent-shell-nono-mode "agent-shell-nono" nil)
 (autoload 'agent-shell-nono-mode "agent-shell-nono"
-"Launch agents with nono and `agent-shell-nono-command-prefix'.
+"Launch agents with nono using per-session generated profiles.
 
 This is a global minor mode.  If called interactively, toggle the
 `Agent-Shell-Nono mode' mode.  If the prefix argument is positive,
