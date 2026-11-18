@@ -359,6 +359,22 @@ reads already fail at the kernel level."
   :type '(repeat string)
   :group 'agent-shell-utils)
 
+(defcustom agent-shell-nono-default-approvals '(("$HOME/.local/share/" . "read"))
+  "(PATH . ACCESS) grants auto-approved in every session, never in the profile.
+ACCESS is \"read\", \"write\" or \"readwrite\".  Like the persisted
+.dir-locals.el grants these only auto-approve nono elevation
+requests; they are deliberately absent from the generated Landlock
+baseline, which cannot re-allow a path inside a denied parent.  Use
+this for paths every agent needs.  The default grants read access to
+~/.local/share/: the default profile denies ~/.local/share/keyrings
+inside it, so a baseline rule would conflict and nono would refuse to
+start.  Paths may contain ~ or $VARs."
+  :type '(repeat (cons (string :tag "Path")
+                       (choice (const "read")
+                               (const "write")
+                               (const "readwrite"))))
+  :group 'agent-shell-utils)
+
 ;;; Internal state.
 
 (defvar agent-shell-nono--previous-command-prefix nil)
@@ -383,20 +399,30 @@ reads already fail at the kernel level."
   "Secret URL token authenticating this session's approval callbacks.")
 (defvar-local agent-shell-nono--session-profile-file nil
   "Generated nono profile file last used for this agent buffer.")
-(defvar-local agent-shell-nono--remembered-approvals nil
-  "Alist of (PATH . ACCESS) approvals remembered for this session.
-Answering an approval with `a' fills this list and additionally
-persists the grant via `agent-shell-nono-extra-grants' in the
-session directory's .dir-locals.el.")
+(defvar-local agent-shell-nono--session-approvals nil
+  "Alist of (PATH . ACCESS) approvals granted for this session.
+Answering an approval with `a' fills this list (matching later
+requests auto-approve) and additionally persists the grant via
+`agent-shell-nono-extra-grants' in the session directory's
+.dir-locals.el.  Never baked into the generated profile.")
+
+(defvar-local agent-shell-nono--persisted-grants nil
+  "Grants loaded once from .dir-locals.el files above the session dir.
+Used only to auto-approve matching nono elevation requests; never
+baked into the generated Landlock profile, where they could overlap
+the default allow/deny policy and make nono refuse to start.")
 
 (defvar agent-shell-nono-extra-grants nil
   "Directory-local (PATH . ACCESS) nono grants, written by answering `a'.
 ACCESS is \"read\", \"write\" or \"readwrite\".  Meant to be set through
 .dir-locals.el: `agent-shell-nono--approval-ask' appends grants there
-when you approve permanently, and `agent-shell-nono--dir-locals-grants'
-reads them back from the session directory and its ancestors when a
-profile is generated, so \"always\" approvals are reused and auditable
-per project.")
+when you approve permanently, and loaded back on later launches into
+`agent-shell-nono--persisted-grants'.  Like `agent-shell-nono-default-approvals'
+these only auto-approve matching nono elevation requests; they are
+intentionally NOT baked into the generated profile: Landlock cannot
+re-allow a path inside a denied parent (or deny one inside an allowed
+parent), so baseline rules overlapping the default policy make nono
+refuse to start.")
 
 (defun agent-shell-nono--safe-extra-grants-p (value)
   "Non-nil when VALUE is a list of (PATH . ACCESS) grant pairs."
@@ -726,11 +752,35 @@ belongs to Emacs, not to an agent sandbox or systemd service."
     (agent-shell-nono--approval-ask
      (pop agent-shell-nono--approval-queue))))
 
-(defun agent-shell-nono--remembered-p (buffer path access)
-  "Non-nil when BUFFER already remembers an approval for PATH and ACCESS."
+(defun agent-shell-nono--auto-approved-p (buffer path access)
+  "Non-nil when BUFFER already auto-approves PATH and ACCESS.
+Covers this session's `a' answers, grants persisted in
+.dir-locals.el files above the session directory, and
+`agent-shell-nono-default-approvals'.
+
+shortcut: matching is exact-path, a grant on a parent dir does
+not auto-approve requests for paths below it; upgrade to a prefix
+match when that gets annoying."
   (with-current-buffer buffer
+    (unless agent-shell-nono--persisted-grants
+      (setq agent-shell-nono--persisted-grants
+            (agent-shell-nono--dir-locals-grants)))
     (member (cons path (downcase access))
-            agent-shell-nono--remembered-approvals)))
+            (mapcar (lambda (pair)
+                      (cons (expand-file-name
+                             (substitute-in-file-name (car pair)))
+                            (cdr pair)))
+                    (append agent-shell-nono--session-approvals
+                            agent-shell-nono--persisted-grants
+                            agent-shell-nono-default-approvals)))))
+
+(defun agent-shell-nono--record-grant (path access)
+  "Remember PATH ACCESS for BUFFER and persist it to .dir-locals.el.
+PATH may be relative to the session directory."
+  (cl-pushnew (cons (expand-file-name path) (downcase access))
+              agent-shell-nono--session-approvals
+              :test #'equal)
+  (agent-shell-nono--persist-grant path access))
 
 (defun agent-shell-nono--approval-ask (entry)
   "Surface approval ENTRY as an approval prompt in its agent-shell session."
@@ -744,26 +794,42 @@ belongs to Emacs, not to an agent sandbox or systemd service."
            ;; nono already gave up and closed the connection.
            ((not (process-live-p process)) nil)
            ((not (buffer-live-p buffer)) ?n)
-           ((agent-shell-nono--remembered-p buffer path access) ?a)
+           ((agent-shell-nono--auto-approved-p buffer path access) ?a)
            (t
             (with-current-buffer buffer
               (when-let* ((window (get-buffer-window buffer 'visible)))
                 (select-window window 'norecord))
               (ding)
-              (read-char-from-minibuffer
-               (format (concat "[nono:%s] allow %s access to %s (pid %s)? "
-                               "y / n / a(lways for this directory): ")
-                       (buffer-name buffer) (downcase access) path
-                       (or (map-elt request :child_pid) "?"))
-               (list ?y ?n ?a)))))))
+              (let ((char (read-char-from-minibuffer
+                           (format (concat "[nono:%s] allow %s access to %s "
+                                           "(pid %s)? y / n / "
+                                           "a(lways for this directory) / "
+                                           "e(dit path): ")
+                                   (buffer-name buffer) (downcase access) path
+                                   (or (map-elt request :child_pid) "?"))
+                           (list ?y ?n ?a ?e))))
+                ;; `e': answer for a path typed in the minibuffer
+                ;; instead, e.g. a parent directory to grant
+                ;; permanently.  An edited path is granted once; `a'
+                ;; persists it like the original path would.
+                (when (eq char ?e)
+                  (setq path
+                        (expand-file-name
+                         (read-directory-name
+                          (format "[nono] grant %s access to (parent dir ok): "
+                                  (downcase access))
+                          nil (or path default-directory) t))
+                        char
+                        (read-char-from-minibuffer
+                         (format "[nono] allow %s access to %s (edited)? y / n / a: "
+                                 (downcase access) path)
+                         (list ?y ?n ?a))))
+                char))))))
     (cond
      ((eq answer ?a)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
-          (cl-pushnew (cons path (downcase access))
-                      agent-shell-nono--remembered-approvals
-                      :test #'equal)
-          (agent-shell-nono--persist-grant path access)))
+          (agent-shell-nono--record-grant path access)))
       (agent-shell-nono--approval-reply process "{\"decision\":\"grant\"}"))
      ((eq answer ?y)
       (agent-shell-nono--approval-reply process "{\"decision\":\"grant\"}"))
@@ -798,21 +864,6 @@ belongs to Emacs, not to an agent sandbox or systemd service."
                         (file-attributes file))))))
           (when (> age (* 7 24 3600))
             (ignore-errors (delete-file file))))))))
-
-(defun agent-shell-nono--remembered-grants ()
-  "Turn remembered and persisted approvals into profile filesystem entries."
-  (let ((allow nil) (read nil) (read-file nil) (write nil) (write-file nil))
-    (dolist (pair (seq-uniq (append agent-shell-nono--remembered-approvals
-                                    (agent-shell-nono--dir-locals-grants))
-                            #'equal))
-      (let ((path (car pair))
-            (is-write (member (cdr pair) '("write" "readwrite"))))
-        (if (file-directory-p path)
-            (if is-write (push path allow) (push path read))
-          (if is-write (push path write-file) (push path read-file)))))
-    (list :allow (vconcat allow) :read (vconcat read)
-          :read_file (vconcat read-file)
-          :write (vconcat write) :write_file (vconcat write-file))))
 
 (defun agent-shell-nono--linux-overrides (approval-url ssh-socket)
   "Build the linux platform override for APPROVAL-URL and SSH-SOCKET."
@@ -865,8 +916,7 @@ belongs to Emacs, not to an agent sandbox or systemd service."
 
 (defun agent-shell-nono--profile-spec (approval-url ssh-socket)
   "Build the nono profile spec for APPROVAL-URL and SSH-SOCKET."
-  (let* ((extra (agent-shell-nono--remembered-grants))
-         (linux (agent-shell-nono--linux-overrides approval-url ssh-socket)))
+  (let* ((linux (agent-shell-nono--linux-overrides approval-url ssh-socket)))
     (append
      (list
       :extends "default"
@@ -881,17 +931,13 @@ belongs to Emacs, not to an agent sandbox or systemd service."
                         (vconcat agent-shell-nono-allow-domains))))
       :security (list :wsl2_proxy_policy "error")
       :filesystem (list
-                   :allow (vconcat agent-shell-nono-workspace-write-paths
-                                   (plist-get extra :allow))
+                   :allow (vconcat agent-shell-nono-workspace-write-paths)
                    :read (vconcat agent-shell-nono-system-read-paths
-                                  agent-shell-nono-user-read-paths
-                                  (plist-get extra :read))
+                                  agent-shell-nono-user-read-paths)
                    :read_file (vconcat agent-shell-nono-read-file-paths
-                                      '("$HOME/.ssh/known_hosts")
-                                      (plist-get extra :read_file))
-                   :write (plist-get extra :write)
-                   :write_file (vconcat agent-shell-nono-write-file-paths
-                                        (plist-get extra :write_file))
+                                      '("$HOME/.ssh/known_hosts"))
+                   :write []
+                   :write_file (vconcat agent-shell-nono-write-file-paths)
                    :deny (vconcat agent-shell-nono-extra-deny-paths)
                    :bypass_protection
                    (vconcat agent-shell-nono-bypass-protection-paths))
@@ -901,8 +947,8 @@ belongs to Emacs, not to an agent sandbox or systemd service."
 
 (defun agent-shell-nono--generate-profile ()
   "Write the profile for the current agent buffer; return its path.
-Regenerated on every launch so customizations and remembered
-approvals take effect on the next launch of a session."
+Regenerated on every launch so customization changes take effect on
+the next launch of a session; approvals never enter the profile."
   (let* ((dir (agent-shell-nono--profile-directory))
          (name (format "agent-shell-%d-%d" (emacs-pid)
                        (cl-incf agent-shell-nono--launch-counter)))
