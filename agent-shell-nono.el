@@ -359,7 +359,9 @@ reads already fail at the kernel level."
   :type '(repeat string)
   :group 'agent-shell-utils)
 
-(defcustom agent-shell-nono-default-approvals '(("$HOME/.local/share/" . "read"))
+(defcustom agent-shell-nono-default-approvals
+  '(("$HOME/.local/share/" . "read")
+    ("$HOME/.pi/agent/models.json" . "read"))
   "(PATH . ACCESS) grants auto-approved in every session, never in the profile.
 ACCESS is \"read\", \"write\" or \"readwrite\".  Like the persisted
 .dir-locals.el grants these only auto-approve nono elevation
