@@ -1,10 +1,10 @@
-;;; agent-shell-nono.el --- Nono sandbox launcher for agent-shell -*- lexical-binding: t -*-
+;;; agent-shell-nono.el --- Minimal sandbox launcher for agent-shell -*- lexical-binding: t -*-
 
 ;; Copyright (C) 2026 Tim Felgentreff
 
 ;; Author: Tim Felgentreff
 ;; URL: https://github.com/timfel/agent-shell-utils
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "29.1") (agent-shell "0.55.1"))
 ;; Keywords: tools, convenience
 
@@ -12,96 +12,45 @@
 
 ;;; Commentary:
 
-;; Launch agents through nono only.  No systemd-run, no bubblewrap.
+;; Two independent layers:
 ;;
-;; Instead of relying on globally installed nono profile files, each
-;; agent buffer gets a generated JSON profile (written under
-;; `agent-shell-nono-generated-profile-directory') on every launch.
-;; The profile extends nono's built-in `default' profile and is
-;; assembled from the customizations below.
+;; 1. Resource limits, ALWAYS on: with `agent-shell-nono-mode'
+;;    enabled (even if later turned off) every agent command is
+;;    wrapped in a transient `systemd-run --user --scope' that caps
+;;    CPU quota and memory.
 ;;
-;; Resource limits are enforced OUTSIDE nono, via a transient
-;; `systemd-run --user --scope' wrapper (Linux), because the two
-;; mechanisms cannot mix:
+;; 2. Sandboxing, on while `agent-shell-nono-mode' is enabled: at
+;;    agent launch you are asked, once per session, two questions:
 ;;
-;;   * When nono is given --memory or --max-processes it relocates the
-;;     sandboxed tree into its own leaf cgroup directly under
-;;     user@<uid>.service (see nono resource-limits docs), escaping any
-;;     enclosing systemd scope, so outer systemd limits would not apply.
-;;   * nono has no CPU-quota facility at all, and its --max-processes
-;;     maps to pids.max which counts threads too - too coarse a knob
-;;     for an agent stack of node + pi + forked tools.
+;;      * network: no network / HTTP GET only / all network
+;;      * filesystem: CWD + /tmp writable, rest read-only / full access
 ;;
-;; So nono gets no resource flags and stays inside the scope, where:
+;;    The answers generate a minimal nono profile.  X11, Wayland,
+;;    PulseAudio and GPU nodes stay reachable under both filesystem
+;;    answers; podman realistically needs the full-access answer.
+;;    "All network" plus "full filesystem" skips nono entirely:
+;;    nothing left to enforce beyond the resource limits.
 ;;
-;;   * `agent-shell-nono-cpu-limit' becomes CPUQuota (in whole CPUs).
-;;   * `agent-shell-nono-memory-limit-gb' (bounded by
-;;     `agent-shell-nono-memory-fraction' of host memory) becomes
-;;     MemoryMax with MemorySwapMax=0, so the cap cannot spill to swap.
-;;
-;; Filesystem policy grants read-only access to system-wide tool
-;; locations (`agent-shell-nono-system-read-paths': /usr, /bin, /etc
-;; and friends) so system-installed compilers and tools work.
-;; Restrictions apply only where escape risk justifies it:
-;; socket-bearing runtime directories (/run, /var/run) stay ungranted
-;; except for the specific sockets listed below.  X11 is deliberately
-;; NOT sandboxed: DISPLAY and XAUTHORITY are inherited untouched, and
-;; Landlock cannot deny /tmp/.X11-unix inside the allowed /tmp anyway.
-;; Approval happens on the cookie instead - ~/.Xauthority is not
-;; granted, so the first Xlib client that needs authorization escalates
-;; to an Emacs approval prompt and only then reaches the real X server.
-;; Wayland stays usable:
-;; $XDG_RUNTIME_DIR/wayland-* is granted as a Unix socket and
-;; `agent-shell-nono-allow-gpu' opens render nodes, so graphical
-;; (Wayland) applications work.  Rootless podman is likewise usable by
-;; default (`agent-shell-nono-podman').  Its $XDG_RUNTIME_DIR runtime
-;; trees sit under a read-only parent, where Landlock denies a write
-;; WITHOUT escalating it, so they are baked read-write into the profile
-;; (`agent-shell-nono-podman-write-paths'); the home container storage
-;; and config lie outside the grant set, so they are auto-approved via
-;; elevation (`agent-shell-nono-podman-approvals').
-;;
-;; On native Linux, capability elevation is enabled.  File accesses
-;; outside the generated grant set are escalated to Emacs instead of a
-;; terminal prompt: nono's supervisor POSTs each request to a tiny
-;; loopback HTTP server implemented in this file, which surfaces a
-;; yes/no approval prompt scoped to the owning agent-shell buffer.
-;; Answering `a' additionally records the path in .dir-locals-2.el (not
-;; committed, never in the generated profile), so later elevation
-;; requests for it auto-approve.  Grants already auto-approved in every
-;; session (`agent-shell-nono-default-approvals',
-;; `agent-shell-nono-podman-approvals') are never written back there.
+;;    Note on "HTTP GET only": nono can only L7-filter traffic for
+;;    explicitly allowlisted domains, not globally.  The GET choice
+;;    enables the proxy with a GET-only rule and denies everything
+;;    else, which in practice means "almost nothing works".  Good for
+;;    caging a runaway agent, useless for real web access; pick
+;;    "all network" when the agent must fetch something.
 
 ;;; Code:
 
 (require 'agent-shell)
-(require 'agent-shell-utils)
 (require 'subr-x)
 (require 'json)
 (require 'cl-lib)
 
 ;;; Customization.
 
-(defcustom agent-shell-nono-enabled t
-  "When non-nil, sandbox agent processes with nono.
-Missing nono is an error.  Explicitly setting this to nil launches
-agents completely unsandboxed."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-generated-profile-directory
-  (expand-file-name "nono/generated/" user-emacs-directory)
-  "Directory for per-session nono profiles generated by Emacs.
-Files here are rewritten on every agent launch and pruned when agent
-buffers die or Emacs restarts."
-  :type 'directory
-  :group 'agent-shell-utils)
-
 (defcustom agent-shell-nono-memory-limit-gb 32
   "Maximum memory, in GiB, enforced via systemd-run MemoryMax.
-The effective cap is the smaller of this value and
-`agent-shell-nono-memory-fraction' of total host memory.  Linux only;
-nil disables the memory cap."
+Bounded by `agent-shell-nono-memory-fraction' of host memory.  Linux
+only; nil disables the memory cap."
   :type '(choice (const :tag "No limit" nil) integer)
   :group 'agent-shell-utils)
 
@@ -111,1024 +60,256 @@ nil disables the memory cap."
   :group 'agent-shell-utils)
 
 (defcustom agent-shell-nono-cpu-limit 4
-  "CPU quota for agent sandboxes, in whole CPUs, via systemd-run.
-4 means 400% CPUQuota, i.e. as much CPU as four fully busy cores.
-Applied as CPUQuota on a transient systemd scope that wraps the whole
-nono invocation; requires a systemd user session on Linux.  nil
-disables CPU throttling."
+  "CPU quota for agent sessions, in whole CPUs, via systemd-run CPUQuota.
+4 means 400%% CPUQuota.  nil disables CPU throttling."
   :type '(choice (const :tag "No limit" nil) integer)
   :group 'agent-shell-utils)
 
-(defcustom agent-shell-nono-capability-elevation t
-  "When non-nil, enable nono capability elevation on native Linux.
-With elevation enabled, file accesses outside the generated grant set
-are intercepted by nono's supervisor and routed to the Emacs approval
-prompt implemented in this file.  Without it the sandbox is static and
-denials are silent.  Unavailable on macOS and WSL2."
-  :type 'boolean
+(defcustom agent-shell-nono-generated-profile-directory
+  (expand-file-name "nono/generated/" user-emacs-directory)
+  "Directory for per-session nono profiles generated by Emacs."
+  :type 'directory
   :group 'agent-shell-utils)
 
-(defcustom agent-shell-nono-approval-timeout-secs 300
-  "Seconds nono's supervisor waits for an Emacs approval answer.
-nono denies the request when its own timeout expires."
-  :type 'integer
-  :group 'agent-shell-utils)
+;;; Session answers.
 
-(defcustom agent-shell-nono-allow-gpu t
-  "When non-nil, allow GPU/render-node access (needed by Wayland GUI apps)."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-network-block nil
-  "When non-nil, block all outbound network access from agents."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-allow-domains nil
-  "Optional list of domains for the nono proxy allowlist.
-When non-nil, outbound traffic is proxy-filtered and only these domains
-are reachable (e.g. \"github.com\" or \"https://github.com/org/**\")."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-ssh-agent t
-  "When non-nil, native Linux launches get a host-managed SSH agent.
-The agent socket lives under XDG_RUNTIME_DIR, outside the sandbox, and
-is granted to the agent as a single Unix socket together with
-SSH_AUTH_SOCK and a destination-unconstrained, batch-mode
-GIT_SSH_COMMAND."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-reuse-existing-ssh-agent t
-  "When non-nil, reuse a reachable SSH agent with loaded identities.
-An agent already configured via SSH_AUTH_SOCK with at least one
-identity is granted to the sandbox directly.  Otherwise a dedicated
-Emacs-managed agent is started under XDG_RUNTIME_DIR."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-ssh-agent-keys '("~/.ssh/id_ed25519")
-  "Private key files to load on the host when the managed SSH agent is empty.
-Keys are not destination-constrained: sandboxed clients can authenticate
-anywhere a loaded key is accepted.  Private-key files need not be readable
-inside the sandbox.  Set nil to load keys manually with ssh-add instead.
-Encrypted keys must be unlocked on the host; startup never prompts for a
-passphrase on the agent's ACP connection."
-  :type '(repeat file)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-system-read-paths
-  '("/usr" "/bin" "/sbin" "/lib" "/lib64" "/usr/local" "/etc" "/opt"
-    "/nix/store" "/proc" "/proc/sys/vm" "/proc/sys/kernel"
-    "/proc/sys/crypto" "/sys/devices/system/cpu"
-    "/sys/devices/system/node" "/sys/kernel/mm"
-    "/sys/bus" "/sys/class"
-    "/sys/fs/cgroup/user.slice" "/run/user"
-    "/var/lib/sss/pubconf" "/var/lib/flatpak/exports")
-  "System-wide directories granted read-only so system tools work.
-This keeps system-installed compilers, linkers and utilities usable.
-It also covers the resource-limit introspection recent Node releases
-perform at startup (walking cpu.max/memory.max up the cgroup ancestors
-of the systemd-run scope, plus /proc/sys/vm and cpu/online probes):
-the scope names are per-launch, so the whole user.slice subtree is
-granted.  Read-only cannot defeat the caps (only write access to the
-limit files could, per nono's resource-limits docs).
-Read-only /proc lets ps, libuv and friends enumerate processes (list
-plus per-PID files, same-uid); writes to /proc/sys knobs stay
-ungranted.  /run/user is read-only too: listing it exposes only uid
-directory names, while /run and /var/run stay ungranted entirely.
-Socket-bearing runtime directories (/run, /var/run) are deliberately
-absent as writable or socket-granted paths: service sockets there
-(systemd, D-Bus, dbus-broker, ...) are escape paths and are not
-granted."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-workspace-write-paths
-  (list "$HOME/.cache"
-        "$HOME/.cline"
-        "$HOME/.codex"
-        "$HOME/.config/goose"
-        "$HOME/.config/opencode"
-        "$HOME/.local/share/goose"
-        "$HOME/.local/state/goose"
-        "$HOME/.local/share/opencode"
-        "$HOME/.eclipse"
-        "$HOME/.gradle"
-        "$HOME/.hermes"
-        "$HOME/.m2"
-        "$HOME/.mx"
-        "$HOME/.npm"
-        "$HOME/.ol"
-        "$HOME/.opencode"
-        "$HOME/.pi"
-        "$HOME/dev/.metadata"
-        "$WORKDIR/../graal"
-        "$WORKDIR/../graalos"
-        "$WORKDIR/../graalos-image-builder"
-        "$WORKDIR/../graal-enterprise"
-        "$WORKDIR/../ci-overlays"
-        "$WORKDIR/../wargus"
-        "$WORKDIR/../stratagus"
-        "$WORKDIR/../war1gus"
-        "$WORKDIR/../stargus"
-        "$WORKDIR/../mx"
-        (list :path "/tmp" :when "linux")
-        (list :path "/dev/shm" :when "linux"))
-  "Directories granted read-write in generated nono profiles.
-Entries are strings or {path, when} condition objects.  The workdir
-itself is always read-write.  /dev/shm is the POSIX shared-memory
-tmpfs; PulseAudio clients and Chromium-family programs create segments
-there, and it sits at the same trust level as the granted /tmp."
-  :type '(repeat (choice (string :tag "Path")
-                         (plist :options [(const "path")] :tag "Conditional")))
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-user-read-paths
-  '("$HOME/.agents"
-    "$HOME/.bun"
-    "$HOME/.bundle"
-    "$HOME/.cargo"
-    "$HOME/.config/gh"
-    "$HOME/.config/git"
-    "$HOME/.config/mise"
-    "$HOME/.local/bin"
-    "$HOME/.local/lib"
-    "$HOME/.local/share/mise"
-    "$HOME/.local/share/uv"
-    "$HOME/.nvm"
-    "$HOME/.pyenv"
-    "$HOME/.rustup"
-    "$HOME/.sdkman"
-    "$HOME/bin"
-    "$HOME/dev"
-    "$HOME/dotfiles/bin"
-    "$HOME/.config/fontconfig/fonts.conf"
-    "$HOME/.config/kdedefaults"
-    "$HOME/.local/share/fonts"
-    "$HOME/.local/share/flatpak/exports"
-    "$HOME/.local/state/gh"
-    "$XDG_RUNTIME_DIR")
-  "Directories granted read-only in generated nono profiles.
-Includes desktop-platform discovery data (fonts, icon and mime
-exports, KDE defaults) so GUI apps launched by agents start without
-prompting, and a read-only listing of $XDG_RUNTIME_DIR: listing the
-runtime directory only reveals socket names; connecting to a socket is
-separately mediated by the profile's unix_socket grants, so this does
-not reopen the D-Bus/systemd escape surface."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-read-file-paths
-  '("$HOME/.gitconfig"
-    "$HOME/.gitignore"
-    "$HOME/.bash_profile"
-    "$HOME/.bashrc"
-    "$HOME/.config/mise/config.toml"
-    "$HOME/.config/mise/mise.lock"
-    "$HOME/.cline/data/globalState.json"
-    "$HOME/.cline/data/settings/cline_mcp_settings.json"
-    "$HOME/.codex/config.toml"
-    "$HOME/.config/goose/adversary.md"
-    "$HOME/.config/goose/config.yaml"
-    "$HOME/.config/goose/permission.yaml"
-    "$HOME/.config/opencode/opencode.jsonc"
-    "$HOME/.hermes/SOUL.md"
-    "$HOME/.hermes/config.yaml"
-    "$HOME/.m2/settings.xml"
-    "$HOME/.mavenrc"
-    "$HOME/.gdbinit"
-    "$HOME/.gdb/graalpy.py"
-    "$HOME/.gemrc"
-    "$HOME/.hgrc"
-    "$HOME/.irbrc"
-    "$HOME/.mambarc"
-    "$HOME/.pdbrc"
-    "$HOME/.screenrc"
-    "$HOME/.tmux.conf"
-    "$HOME/.tmux.bashrc"
-    "$HOME/.topazini"
-    "$HOME/.vimrc"
-    "$HOME/.config/bottom/bottom.toml"
-    "$HOME/.config/llama.cpp/models.ini"
-    "$HOME/.config/kdeglobals"
-    "$HOME/.config/kwinrc"
-    "$HOME/.config/dolphinrc"
-    "$HOME/.config/user-dirs.dirs"
-    "$HOME/.local/share/user-places.xbel")
-  "Single files granted read-only in generated nono profiles.
-nono's default deny groups block shell dotfiles; the grants in this
-variable plus `agent-shell-nono-bypass-protection-paths' reopen them."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-bypass-protection-paths
-  '("$HOME/.ssh/known_hosts" "$HOME/.bashrc" "$HOME/.bash_profile"
-    "$HOME/.config/kdeglobals" "$HOME/.config/kwinrc"
-    "$HOME/.config/dolphinrc" "$HOME/.config/user-dirs.dirs"
-    "$HOME/.local/share/user-places.xbel" "$HOME/.config/kdedefaults"
-    "$HOME/.config/QtProject.conf")
-  "Default deny rules to lift for the read grants above.
-`bypass_protection' only removes the matching deny rule; access still
-needs a matching grant in one of the read lists."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-write-file-paths
-  '("$HOME/.config/QtProject.conf")
-  "Single files granted read-write in generated nono profiles.
-The Qt platform layer creates and updates QtProject.conf on every GUI
-program start, so denying it makes every sandboxed Qt app prompt."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-pulse-audio t
-  "When non-nil, sandboxed games and media tools may play sound.
-Adds $XDG_RUNTIME_DIR/pulse/native to the profile's unix_socket
-grants.  Like the Wayland grant this trades a small escape surface
-(audio output and information about playing streams) for usability."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-extra-deny-paths
-  '("/root" "$HOME/.config/mc" "$HOME/.config/onedrive"
-    "$HOME/.config/pulse" "$HOME/.config/rclone")
-  "Paths explicitly denied in generated profiles even when readable.
-Only rules that do not overlap an allowed parent belong here: Landlock
-cannot express a deny inside an allowed parent, and nono refuses to
-start on conflicting policy.  /etc/shadow and friends are deliberately
-absent \u2014 they are mode 000/0400 root-owned files, so unprivileged
-reads already fail at the kernel level."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-wayland-sockets '("wayland-0" "wayland-1")
-  "Socket names under $XDG_RUNTIME_DIR granted for Wayland display access."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-default-approvals
-  '(("$HOME/.local/share/" . "read")
-    ("$HOME/.pi/agent/models.json" . "read"))
-  "(PATH . ACCESS) grants auto-approved in every session, never in the profile.
-ACCESS is \"read\", \"write\" or \"readwrite\".  Like the persisted
-.dir-locals-2.el grants these only auto-approve nono elevation
-requests; they are deliberately absent from the generated Landlock
-baseline, which cannot re-allow a path inside a denied parent.  Use
-this for paths every agent needs.  The default grants read access to
-~/.local/share/: the default profile denies ~/.local/share/keyrings
-inside it, so a baseline rule would conflict and nono would refuse to
-start.  Paths may contain ~ or $VARs.  Entries here are NEVER written
-back to a directory-local file: `agent-shell-nono--persist-grant'
-skips any grant already covered by this list."
-  :type '(repeat (cons (string :tag "Path")
-                       (choice (const "read")
-                               (const "write")
-                               (const "readwrite"))))
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-podman t
-  "When non-nil, let agents run rootless podman by default.
-The $XDG_RUNTIME_DIR runtime trees (libpod, podman, containers) live
-under a read-granted parent, so Landlock denies a write there WITHOUT
-escalating it (only accesses outside the grant set escalate); they are
-therefore baked into the generated profile as read-write via
-`agent-shell-nono-podman-write-paths'.  The container storage and
-config directories under the home directory lie outside the grant set,
-so they are auto-approved via elevation instead
-(`agent-shell-nono-podman-approvals').  Set nil to require an
-interactive approval before an agent can reach container state."
-  :type 'boolean
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-podman-write-paths
-  '("$XDG_RUNTIME_DIR/libpod"
-    "$XDG_RUNTIME_DIR/podman"
-    "$XDG_RUNTIME_DIR/containers")
-  "Podman runtime directories baked read-write into the profile baseline.
-Used on native Linux when `agent-shell-nono-podman' is non-nil.  Their
-parent $XDG_RUNTIME_DIR is granted read-only, and Landlock cannot
-escalate a write inside an already-granted (read) directory, so these
-must be baked as read-write grants rather than routed through
-approval.  Like /tmp and /dev/shm, a read-write child under a
-read-only parent is accepted by nono."
-  :type '(repeat string)
-  :group 'agent-shell-utils)
-
-(defcustom agent-shell-nono-podman-approvals
-  '(("$HOME/.local/share/containers" . "readwrite")
-    ("$HOME/.config/containers" . "readwrite"))
-  "Home container trees auto-approved when `agent-shell-nono-podman' is set.
-(PATH . ACCESS) pairs default-approved exactly like
-`agent-shell-nono-default-approvals': they sit outside the grant set,
-so elevation fires and matching requests are granted without prompting
-(prefix match: a directory covers everything below it).  Never baked
-into the profile nor persisted to a directory-local file."
-  :type '(repeat (cons (string :tag "Path")
-                       (choice (const "read")
-                               (const "write")
-                               (const "readwrite"))))
-  :group 'agent-shell-utils)
-
-;;; Internal state.
-
-(defvar agent-shell-nono--previous-command-prefix nil)
-(defvar agent-shell-nono--ssh-agent-process nil
-  "SSH-agent process started by this Emacs, if any.")
-(defvar agent-shell-nono--wsl-p 'unset
-  "Cached WSL2 detection result.")
-(defvar agent-shell-nono--launch-counter 0
-  "Counter used to name generated profiles.")
-(defvar agent-shell-nono--approval-server nil
-  "Loopback HTTP server process for nono approval webhooks.")
-(defvar agent-shell-nono--approval-port nil
-  "TCP port of the approval webhook server.")
-(defvar agent-shell-nono--approval-sessions (make-hash-table :test 'equal)
-  "Map of per-session URL token to agent-shell buffer.")
-(defvar agent-shell-nono--approval-queue nil
-  "Queue of pending approval request entries.")
-(defvar agent-shell-nono--approval-active nil
-  "The entry currently being answered in the minibuffer, or nil.")
-
-(defvar-local agent-shell-nono--session-token nil
-  "Secret URL token authenticating this session's approval callbacks.")
+(defvar-local agent-shell-nono--session-network nil
+  "Per-session network answer: nil (not asked), or block, get, all.")
+(defvar-local agent-shell-nono--session-fs nil
+  "Per-session filesystem answer: nil (not asked), or restricted, full.")
 (defvar-local agent-shell-nono--session-profile-file nil
   "Generated nono profile file last used for this agent buffer.")
-(defvar-local agent-shell-nono--session-approvals nil
-  "Alist of (PATH . ACCESS) approvals granted for this session.
-Answering an approval with `a' fills this list (matching later
-requests auto-approve) and additionally persists the grant via
-`agent-shell-nono-extra-grants' in the session directory's
-.dir-locals-2.el (unless already auto-approved in every session).
-Never baked into the generated profile.")
 
-(defvar-local agent-shell-nono--persisted-grants nil
-  "Grants loaded once from directory-local files above the session dir.
-Used only to auto-approve matching nono elevation requests; never
-baked into the generated Landlock profile, where they could overlap
-the default allow/deny policy and make nono refuse to start.")
+(defun agent-shell-nono--ask-session (buffer)
+  "Ask BUFFER's owner for the network and filesystem policy, once."
+  (with-current-buffer buffer
+    (unless agent-shell-nono--session-network
+      (setq agent-shell-nono--session-network
+            (pcase (read-char-from-minibuffer
+                    "[nono] network: (n)o network / (G)ET only / (a)ll: "
+                    '(?n ?G ?a))
+              (?n 'block)
+              (?G 'get)
+              (_ 'all))
+            agent-shell-nono--session-fs
+            (if (eq ?r (read-char-from-minibuffer
+                        "[nono] filesystem: (r)w CWD+/tmp only / (f)ull access: "
+                        '(?r ?f)))
+                'restricted
+              'full)))))
 
-(defvar agent-shell-nono-extra-grants nil
-  "Directory-local (PATH . ACCESS) nono grants, written by answering `a'.
-ACCESS is \"read\", \"write\" or \"readwrite\".  Meant to be set through
-.dir-locals-2.el (not committed): `agent-shell-nono--approval-ask'
-appends grants there when you approve permanently, and loads them back
-on later launches into `agent-shell-nono--persisted-grants'.  Like
-`agent-shell-nono-default-approvals'
-these only auto-approve matching nono elevation requests; they are
-intentionally NOT baked into the generated profile: Landlock cannot
-re-allow a path inside a denied parent (or deny one inside an allowed
-parent), so baseline rules overlapping the default policy make nono
-refuse to start.")
+;;; Profile generation.
 
-(defun agent-shell-nono--safe-extra-grants-p (value)
-  "Non-nil when VALUE is a list of (PATH . ACCESS) grant pairs."
-  (and (listp value)
-       (seq-every-p (lambda (pair)
-                      (and (consp pair)
-                           (stringp (car pair))
-                           (member (cdr pair) '("read" "write" "readwrite"))))
-                    value)))
+(defcustom agent-shell-nono-full-access-domains
+  '("strixhalo"                       ; llama.cpp server on the LAN
+    "api.anthropic.com"
+    "api.openai.com"
+    "generativelanguage.googleapis.com"
+    "aiplatform.googleapis.com")
+  "Domains fully allowed (any method) under the GET-only network choice.
+The agent's own model endpoints must work with POST or it is lobotomized;
+\"strixhalo\" is the local llama.cpp host (port needs no matching)."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
 
-(put 'agent-shell-nono-extra-grants 'safe-local-variable
-     #'agent-shell-nono--safe-extra-grants-p)
+(defcustom agent-shell-nono-get-only-domains
+  '(;; code forges
+    "github.com" "raw.githubusercontent.com" "objects.githubusercontent.com"
+    "codeload.github.com" "api.github.com" "gist.github.com"
+    "gist.githubusercontent.com"
+    "gitlab.com" "raw.gitlab.com" "objects.gitlab.com"
+    "codeberg.org" "raw.codeberg.page"
+    "git.sr.ht" "git.savannah.gnu.org" "git.launchpad.net"
+    "kernel.org" "mirrors.kernel.org" "ftp.gnu.org" "ftp.openjdk.java.net"
+    ;; package registries (installs are GETs; image pulls likewise)
+    "repo1.maven.org" "repo.maven.apache.org" "jitpack.io"
+    "plugins.gradle.org" "services.gradle.org" "downloads.gradle.org"
+    "registry.npmjs.org" "registry.yarnpkg.com" "cdn.jsdelivr.net"
+    "unpkg.com"
+    "pypi.org" "files.pythonhosted.org"
+    "index.crates.io" "static.crates.io" "crates.io"
+    "proxy.golang.org" "sum.golang.org" "pkg.go.dev" "go.dev"
+    "rubygems.org" "api.nuget.org" "repo.packagist.org" "pub.dev"
+    "conda.anaconda.org" "download.pytorch.org"
+    "registry-1.docker.io" "cdn-registry-1.docker.io" "auth.docker.io"
+    "quay.io" "ghcr.io"
+    ;; docs and reference
+    "docs.python.org" "doc.rust-lang.org" "docs.rs" "developer.mozilla.org"
+    "man7.org" "www.gnu.org" "docs.oracle.com" "bugs.openjdk.org"
+    "bugs.debian.org" "mail-archive.com" "lore.kernel.org"
+    "stackoverflow.com" "api.stackexchange.com" "stackexchange.com"
+    "superuser.com" "serverfault.com" "askubuntu.com" "unix.stackexchange.com"
+    "en.wikipedia.org" "rfc-editor.org" "datatracker.ietf.org" "www.iana.org"
+    "lwn.net"
+    ;; GET-friendly search endpoints
+    "lite.duckduckgo.com" "html.duckduckgo.com" "duckduckgo.com"
+    "www.bing.com" "search.brave.com"
+    ;; archives: fetch otherwise-blocked pages through the Wayback Machine
+    "archive.org" "web.archive.org"
+    ;; research APIs
+    "api.crossref.org" "api.openalex.org" "api.semanticscholar.org"
+    "arxiv.org" "export.arxiv.org" "dblp.org" "huggingface.co"
+    ;; news (matches the agent-shell-dashboard feeds)
+    "arstechnica.com" "feeds.arstechnica.com" "theverge.com" "engadget.com"
+    "www.theregister.com" "bleepingcomputer.com" "krebsonsecurity.com"
+    ;; work plumbing: Jira/CircleCI readable, not writable
+    "circleci.com" "app.circleci.com" "api.circleci.com"
+    "api.atlassian.net" "*.atlassian.net")
+  "Domains allowed for GET requests only under the GET-only network choice.
+Add project or mirror domains here as needed; anything absent from this
+list and from `agent-shell-nono-full-access-domains' is denied."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
 
-(defun agent-shell-nono--dir-locals-file-grants (file)
-  "Return the grant pairs stored for this package in the directory-local FILE."
+(defun agent-shell-nono--get-only-network ()
+  "Nono network section for the GET-only choice: the curated allowlists.
+shortcut: nono can only L7-filter allowlisted domains, not globally, so
+the GET choice IS the allowlist (agent-shell-nono-get-only-domains) plus
+full-method exemptions for the model APIs
+(`agent-shell-nono-full-access-domains') and all of localhost."
+  (list :network
+        ;; Localhost fully open (webapp dev): loopback connects/binds
+        ;; bypass the proxy's L7 filter, all methods work; nono keeps
+        ;; its own proxy port out of reach.
+        (list :open_port_range (vector (vector 1 65535))
+              :allow_domain
+              (vconcat
+               (append
+                (mapcar (lambda (domain)
+                          (list :domain domain
+                                :endpoints
+                                (vector (list :method "GET" :path "/**"))))
+                        agent-shell-nono-get-only-domains)
+                (mapcar (lambda (domain)
+                          (list :domain domain
+                                :endpoints
+                                (vector (list :method "*" :path "/**"))))
+                        agent-shell-nono-full-access-domains))))))
 
-  (let ((grants nil))
-    (dolist (entry (ignore-errors
-                     (with-temp-buffer
-                       (insert-file-contents file)
-                       (read (current-buffer)))))
-      (dolist (var (cdr-safe entry))
-        (when (eq (car-safe var) 'agent-shell-nono-extra-grants)
-          (dolist (grant (cdr-safe var))
-            (when (consp grant)
-              (push grant grants))))))
-    (nreverse grants)))
+(defun agent-shell-nono--restricted-filesystem ()
+  "Nono filesystem profile: CWD + /tmp writable, rest mostly read-only.
+Extends nono's built-in `default' profile (system paths readable,
+credentials and shell history denied); Landlock cannot grant read over
+nono's protected state roots, which rules out a bare \"read /\".
+X11, Wayland and PulseAudio sockets stay reachable; podman
+realistically needs the full-access answer."
+  (list :extends "default"
+        :filesystem
+        (list :allow (vector "/tmp" "/dev/shm")
+              :unix_socket (vector "$XDG_RUNTIME_DIR/pulse/native")
+              :unix_socket_dir (vector "/tmp/.X11-unix"
+                                       "$XDG_RUNTIME_DIR"))))
 
-(defun agent-shell-nono--dir-locals-grants ()
-  "Collect persisted grants from .dir-locals.el and .dir-locals-2.el files.
-Walks the directory tree above the session directory, reading both
-.dir-locals.el and .dir-locals-2.el in each visited directory."
-  (let ((dir (file-name-as-directory (expand-file-name default-directory)))
-        (grants nil))
-    (while (and (stringp dir) (not (equal dir "/")))
-      (dolist (name (list ".dir-locals.el" ".dir-locals-2.el"))
-        (let ((file (expand-file-name name dir)))
-          (when (file-exists-p file)
-            (dolist (grant (agent-shell-nono--dir-locals-file-grants file))
-              (unless (member grant grants)
-                (push grant grants))))))
-      (setq dir (file-name-directory (directory-file-name dir))))
-    (nreverse grants)))
+(defun agent-shell-nono--profile-spec ()
+  "Build the nono profile for the current buffer's session answers."
+  (append
+   (when (eq agent-shell-nono--session-fs 'restricted)
+     (agent-shell-nono--restricted-filesystem))
+   (list :meta (list :name "agent-shell-session")
+         :workdir (list :access "readwrite")
+         :allow_gpu t)
+   (pcase agent-shell-nono--session-network
+     ('block (list :network (list :block t)))
+     ('get (agent-shell-nono--get-only-network))
+     (_ nil))))
 
-(defun agent-shell-nono--grant-covers-p (grant path access)
-  "Non-nil when GRANT (PATH . ACCESS) covers PATH requesting ACCESS.
-PATH is absolute.  A grant whose PATH is a directory covers every path
-beneath it (prefix match); a grant on a single file covers only that
-file.  Access \"readwrite\" covers read and write requests, otherwise
-the grant must name the requested access exactly."
-  (let ((gpath (expand-file-name (substitute-in-file-name (car grant))))
-        (gaccess (downcase (or (cdr grant) "read")))
-        (p (expand-file-name path))
-        (a (downcase access)))
-    (and (or (equal gaccess "readwrite") (equal gaccess a))
-         (or (equal p gpath)
-             (file-in-directory-p p gpath)))))
+(defun agent-shell-nono--generate-profile (buffer)
+  "Write the nono profile for BUFFER's answers; return its path."
+  (with-current-buffer buffer
+    ;; Serialize before writing: `with-temp-file' switches buffers,
+    ;; which would hide this session buffer's local answers.
+    (let* ((dir (expand-file-name agent-shell-nono-generated-profile-directory))
+           (file (expand-file-name
+                  (format "agent-shell-%d-%d.json"
+                          (emacs-pid) (random #x10000000))
+                  dir))
+           (json-text (json-serialize (agent-shell-nono--profile-spec))))
+      (unless (file-directory-p dir)
+        (make-directory dir t))
+      (with-temp-file file (insert json-text "\n"))
+      (setq agent-shell-nono--session-profile-file file)
+      file)))
 
-(defun agent-shell-nono--globally-approved-p (path access)
-  "Non-nil when PATH ACCESS is auto-approved in every session.
-Covers `agent-shell-nono-default-approvals' and, when
-`agent-shell-nono-podman' is non-nil, `agent-shell-nono-podman-approvals'.
-`agent-shell-nono--persist-grant' uses this to keep such grants out of
-the directory-local file: they need no per-directory persistence."
-  (seq-find (lambda (grant)
-              (agent-shell-nono--grant-covers-p grant
-                                                (expand-file-name path)
-                                                (downcase access)))
-            (append agent-shell-nono-default-approvals
-                    (when agent-shell-nono-podman
-                      agent-shell-nono-podman-approvals))))
-
-(defun agent-shell-nono--persist-grant (path access)
-  "Append grant PATH ACCESS to extra-grants in .dir-locals-2.el.
-Grants already covered by `agent-shell-nono-default-approvals' or
-`agent-shell-nono-podman-approvals' are auto-approved in every session
-and are never written to the file."
-  (if (agent-shell-nono--globally-approved-p path access)
-      (message "[nono] %s (%s) is auto-approved globally, not persisted"
-               (abbreviate-file-name (expand-file-name path)) (downcase access))
-    (let ((file (expand-file-name ".dir-locals-2.el"))
-          (grant (cons (expand-file-name path) (downcase access))))
-    (condition-case-unless-debug err
-        (let* ((data (when (file-exists-p file)
-                       (with-temp-buffer
-                         (insert-file-contents file)
-                         (read (current-buffer)))))
-               (elt (assq nil data))
-               (vars (if elt (cdr elt) nil))
-               (cell (assq 'agent-shell-nono-extra-grants vars)))
-          (if cell
-              (unless (member grant (cdr cell))
-                (setcdr cell (append (cdr cell) (list grant))))
-            (setq vars (cons (cons 'agent-shell-nono-extra-grants
-                                   (list grant))
-                             vars)))
-          (if elt
-              (setcdr elt vars)
-            (setq data (cons (cons nil vars) data)))
-          (with-temp-buffer
-            (pp data (current-buffer))
-            (write-region (point-min) (point-max) file))
-          (message "[nono] persisted grant %s (%s) to %s"
-                   (car grant) (cdr grant) (abbreviate-file-name file)))
-      (error
-       (message "[nono] could not persist grant to %s: %s"
-                file (error-message-string err)))))))
-
-;;; Platform helpers.
-
-(defun agent-shell-nono--wsl-p ()
-  "Return non-nil when running under WSL2."
-  (if (eq agent-shell-nono--wsl-p 'unset)
-      (setq agent-shell-nono--wsl-p
-            (and (eq system-type 'gnu/linux)
-                 (ignore-errors
-                   (with-temp-buffer
-                     (insert-file-contents "/proc/version")
-                     (let ((case-fold-search t))
-                       (and (search-backward "microsoft" nil t) t))))))
-    agent-shell-nono--wsl-p))
+;;; Command prefix.
 
 (defun agent-shell-nono--native-linux-p ()
-  "True when the full nono Linux feature set applies (native Linux)."
-  (and (eq system-type 'gnu/linux) (not (agent-shell-nono--wsl-p))))
-
-(defun agent-shell-nono--elevation-available-p ()
-  "True when capability elevation plus webhook approvals should be used."
-  (and agent-shell-nono-capability-elevation
-       (agent-shell-nono--native-linux-p)))
-
-(defun agent-shell-nono--memory-arg ()
-  "Return a systemd MemoryMax size string such as \"12G\", or nil."
-  (when-let* ((limit agent-shell-nono-memory-limit-gb)
-              (total-kib (ignore-errors (car (memory-info))))
-              (total-gib (/ total-kib 1024.0 1024.0))
-              (capped (max 1 (min limit
-                                  (floor (* agent-shell-nono-memory-fraction
-                                            total-gib))))))
-    (format "%dG" capped)))
+  "systemd-run scopes need native Linux (a systemd user session)."
+  (and (eq system-type 'gnu/linux)
+       (ignore-errors
+         (with-temp-buffer
+           (insert-file-contents "/proc/version")
+           (not (let ((case-fold-search t))
+                  (search-backward "microsoft" nil t)))))))
 
 (defun agent-shell-nono--resource-wrapper ()
-  "Return the systemd-run scope args bounding the agent's resources.
-Includes the \`systemd-run' program itself, ready to prepend before the
-nono invocation, or nil when no limit is configured or systemd-run is
-unavailable.  Nono must NOT be passed --memory/--max-processes
-alongside this wrapper: its supervisor would move the sandboxed tree
-into a leaf cgroup under user@<uid>.service, outside this scope, and
-the limits below would silently not apply."
-  (let ((props
-         (append
-          (when-let* ((cpus (and (agent-shell-nono--native-linux-p)
-                                 agent-shell-nono-cpu-limit
-                                 (max 1 agent-shell-nono-cpu-limit))))
-            (list (format "CPUQuota=%d%%" (* 100 cpus))))
-          (when-let* ((memory (and (agent-shell-nono--native-linux-p)
-                                   (agent-shell-nono--memory-arg))))
-            (list (format "MemoryMax=%s" memory)
-                  "MemorySwapMax=0")))))
-    (when props
-      (append (list "systemd-run" "--user" "--scope" "--quiet")
-              (mapcan (lambda (prop) (list "-p" prop)) props)))))
+  "Return the systemd-run scope args bounding CPU and memory, or nil."
+  (when (agent-shell-nono--native-linux-p)
+    (let ((props
+           (append
+            (when-let* ((cpus (and agent-shell-nono-cpu-limit
+                                   (max 1 agent-shell-nono-cpu-limit))))
+              (list (format "CPUQuota=%d%%" (* 100 cpus))))
+            (when-let* ((limit agent-shell-nono-memory-limit-gb)
+                        (total-kib (car (memory-info)))
+                        (total-gib (/ total-kib 1024.0 1024.0))
+                        (capped (max 1 (min limit
+                                            (floor (* agent-shell-nono-memory-fraction
+                                                      total-gib))))))
+              (list (format "MemoryMax=%dG" capped)
+                    "MemorySwapMax=0")))))
+      (when props
+        (append (list "systemd-run" "--user" "--scope" "--quiet")
+                (mapcan (lambda (p) (list "-p" p)) props)
+                (list "--"))))))
 
-;;; Managed SSH agent (host side, outside the sandbox).
-
-(defun agent-shell-nono--ssh-agent-socket ()
-  "Return the managed socket path, checking its private runtime directory."
-  (let* ((runtime (getenv "XDG_RUNTIME_DIR"))
-         (directory (and runtime (expand-file-name "agent-shell-ssh" runtime))))
-    (unless (and runtime (file-name-absolute-p runtime)
-                 (file-directory-p runtime)
-                 (not (file-remote-p runtime))
-                 (not (string-prefix-p "/tmp/" (file-name-as-directory
-                                                (file-truename runtime)))))
-      (user-error "Managed SSH agent needs XDG_RUNTIME_DIR outside /tmp"))
-    (dolist (path (list runtime directory))
-      (unless (file-exists-p path)
-        (make-directory path)
-        (set-file-modes path #o700))
-      (let ((attrs (file-attributes path)))
-        (unless (and (eq t (file-attribute-type attrs))
-                     (eql (file-attribute-user-id attrs) (user-uid))
-                     (zerop (logand #o077 (file-modes path))))
-          (user-error "SSH-agent directory must be owned by you with mode 0700: %s" path))))
-    (expand-file-name "agent.sock" directory)))
-
-(defun agent-shell-nono--ssh-agent-status (ssh-add)
-  "Probe the current SSH_AUTH_SOCK with SSH-ADD.
-Return 0 for loaded identities, 1 for an empty agent, or 2 if unreachable."
-  (call-process ssh-add nil nil nil "-l"))
-
-(defun agent-shell-nono--ensure-ssh-agent ()
-  "Start or reuse a host SSH agent and load keys if it is empty.
-The socket lives outside the sandbox policy.  A reachable agent
-already configured in the environment is reused as-is; otherwise a
-dedicated Emacs-managed agent is started.  The process started here
-belongs to Emacs, not to an agent sandbox or systemd service."
-  (cl-block agent-shell-nono--ensure-ssh-agent
-  (let ((default-directory (expand-file-name "~/")))
-    ;; Reuse an existing agent that is reachable and has identities.
-    (when (and agent-shell-nono-reuse-existing-ssh-agent
-               (getenv "SSH_AUTH_SOCK")
-               (executable-find "ssh-add")
-               (eq 0 (agent-shell-nono--ssh-agent-status "ssh-add")))
-      (cl-return-from agent-shell-nono--ensure-ssh-agent
-        (getenv "SSH_AUTH_SOCK"))))
-  (let* ((socket (agent-shell-nono--ssh-agent-socket))
-         ;; Do not resolve or run SSH tools in an untrusted workspace.
-         (default-directory (expand-file-name "~/"))
-         (ssh-add (or (executable-find "ssh-add")
-                      (user-error "OpenSSH ssh-add is required")))
-         (process-environment (copy-sequence process-environment)))
-    (setenv "SSH_AUTH_SOCK" socket)
-    ;; Force a noninteractive refusal even when Emacs has a controlling TTY.
-    (setenv "SSH_ASKPASS_REQUIRE" "force")
-    (setenv "SSH_ASKPASS" "/bin/false")
-    (let ((status (agent-shell-nono--ssh-agent-status ssh-add)))
-      (unless (memq status '(0 1))
-        ;; Never replace an unexpected file, symlink, or unresponsive agent.
-        (when (or (file-exists-p socket) (file-symlink-p socket))
-          (user-error "SSH-agent socket is unresponsive; inspect/remove it on the host: %s" socket))
-        (let ((ssh-agent (or (executable-find "ssh-agent")
-                             (user-error "OpenSSH ssh-agent is required")))
-              process ready)
-          (with-temp-buffer
-            (unwind-protect
-                (progn
-                  (setq process (make-process
-                                 :name "agent-shell-ssh-agent" :buffer (current-buffer)
-                                 :command (list ssh-agent "-D" "-a" socket "-P" "")
-                                 :connection-type 'pipe :noquery t :sentinel #'ignore))
-                  (let ((deadline (+ (float-time) 3)))
-                    (while (and (process-live-p process)
-                                (not (memq status '(0 1)))
-                                (< (float-time) deadline))
-                      (accept-process-output process 0.05)
-                      (setq status (agent-shell-nono--ssh-agent-status ssh-add))))
-                  (unless (memq status '(0 1))
-                    (user-error "Could not start SSH agent: %s" (string-trim (buffer-string))))
-                  ;; Killing the startup log buffer must not kill the agent.
-                  (set-process-buffer process nil)
-                  (setq ready t
-                        agent-shell-nono--ssh-agent-process process))
-              (unless ready
-                (when (and process (process-live-p process))
-                  (delete-process process)))))))
-      (when (and (eq status 1) agent-shell-nono-ssh-agent-keys)
-        (with-temp-buffer
-          (unless (eq 0 (apply #'call-process ssh-add nil (current-buffer) nil
-                               (mapcar #'expand-file-name agent-shell-nono-ssh-agent-keys)))
-            (user-error "Could not load SSH keys (%s).  Unlock on the host with SSH_AUTH_SOCK=%s ssh-add, or customize agent-shell-nono-ssh-agent-keys"
-                        (string-trim (buffer-string)) (shell-quote-argument socket))))))
-    socket)))
-
-;;; Approval webhook server.
-;;
-;; nono's supervisor POSTs {"backend": ..., "request": {...}} to the
-;; webhook URL named in the generated profile and expects
-;; {"decision":"grant"} or {"decision":"deny"}.  The callback URL
-;; carries a per-session random token so that sandboxed processes which
-;; happen to reach the loopback port cannot forge approvals: only
-;; Emacs and nono's supervisor know the token.
-
-(defun agent-shell-nono--session-token-ensure ()
-  "Return (creating if needed) this session's secret callback token."
-  (or agent-shell-nono--session-token
-      (let ((token (format "%08x%08x%08x"
-                           (random #x10000000)
-                           (random #x10000000)
-                           (logand (floor (* (float-time) 1000)) #xfffffff))))
-        (setq agent-shell-nono--session-token token)
-        (puthash token (current-buffer) agent-shell-nono--approval-sessions)
-        token)))
-
-(defun agent-shell-nono--approval-server ()
-  "Start the loopback approval webhook server if needed; return its port."
-  (if (and agent-shell-nono--approval-server
-           (process-live-p agent-shell-nono--approval-server))
-      agent-shell-nono--approval-port
-    (let ((port nil)
-          (attempt 0))
-      (while (and (null port) (< attempt 25))
-        (setq attempt (1+ attempt))
-        (condition-case nil
-            (let* ((candidate (+ 20000 (random 40000)))
-                   (server (make-network-process
-                            :name "agent-shell-nono-approval"
-                            :family 'ipv4
-                            :host "127.0.0.1"
-                            :service candidate
-                            :server t
-                            :noquery t
-                            :filter #'agent-shell-nono--approval-filter
-                            :log #'ignore)))
-              (setq agent-shell-nono--approval-server server
-                    port (process-contact server :service)))
-          (error nil)))
-      (unless port
-        (user-error "Could not bind the agent-shell-nono approval server"))
-      (setq agent-shell-nono--approval-port port)
-      port)))
-
-(defun agent-shell-nono--approval-filter (connection string)
-  "Process filter for one approval webhook CONNECTION receiving STRING."
-  (let ((pending (concat (process-get connection 'pending) string)))
-    (process-put connection 'pending pending)
-    (let ((separator (string-search "\r\n\r\n" pending)))
-      (when separator
-        (let* ((head (substring pending 0 separator))
-               (head-down (downcase head))
-               (content-length
-                (and (string-match "content-length: \\([0-9]+\\)" head-down)
-                     (string-to-number (match-string 1 head-down))))
-               (body-start (+ separator 4)))
-          (when (and content-length
-                     (>= (length pending) (+ body-start content-length)))
-            (let ((body (substring pending body-start
-                                   (+ body-start content-length))))
-              (process-put connection 'pending
-                           (substring pending (+ body-start content-length)))
-              (agent-shell-nono--approval-dispatch connection head body))))))))
-
-(defun agent-shell-nono--approval-dispatch (connection head body)
-  "Route one parsed approval request: HEAD headers, BODY JSON."
-  (let* ((request-line (car (split-string head "\r\n" t)))
-         (token
-          (save-match-data
-            (when (string-match "\\`POST +/approve/\\([0-9a-f]+\\) HTTP"
-                                request-line)
-              (match-string 1 request-line))))
-         (buffer (and token (gethash token agent-shell-nono--approval-sessions)))
-         (payload (ignore-errors (json-parse-string body :object-type 'plist)))
-         (request (and payload (map-elt payload :request))))
-    (cond
-     ((and token buffer (buffer-live-p buffer) request)
-      (push (list :process connection :request request :buffer buffer)
-            agent-shell-nono--approval-queue)
-      (run-with-idle-timer 0 nil #'agent-shell-nono--approval-drain))
-     (t
-      (when token
-        (remhash token agent-shell-nono--approval-sessions))
-      (agent-shell-nono--approval-reply connection "{\"decision\":\"deny\"}")
-      (message "agent-shell-nono: denied approval request for unknown session")))))
-
-(defun agent-shell-nono--approval-reply (connection decision)
-  "Answer nono on CONNECTION with DECISION (a JSON decision body)."
-  (when (process-live-p connection)
-    (condition-case nil
-        (process-send-string
-         connection
-         (format (concat "HTTP/1.1 200 OK\r\n"
-                         "Content-Type: application/json\r\n"
-                         "Content-Length: %d\r\n"
-                         "Connection: close\r\n\r\n"
-                         "%s")
-                 (length decision) decision))
-      ;; The supervisor may already have timed out and closed the socket.
-      (error nil))
-    (ignore-errors (delete-process connection))))
-
-(defun agent-shell-nono--approval-drain ()
-  "Answer the next queued approval request when idle."
-  (when (and (not agent-shell-nono--approval-active)
-             agent-shell-nono--approval-queue)
-    (agent-shell-nono--approval-ask
-     (pop agent-shell-nono--approval-queue))))
-
-(defun agent-shell-nono--auto-approved-p (buffer path access)
-  "Non-nil when BUFFER already auto-approves PATH and ACCESS.
-Covers this session's `a' answers, grants persisted in
-.dir-locals.el/.dir-locals-2.el above the session directory,
-`agent-shell-nono-default-approvals', and -- when
-`agent-shell-nono-podman' is non-nil -- `agent-shell-nono-podman-approvals'.
-Matching is by prefix: a grant on a directory auto-approves every path
-below it, and a \"readwrite\" grant covers read and write requests."
-  (with-current-buffer buffer
-    (unless agent-shell-nono--persisted-grants
-      (setq agent-shell-nono--persisted-grants
-            (agent-shell-nono--dir-locals-grants)))
-    (seq-find (lambda (grant)
-                (agent-shell-nono--grant-covers-p grant path access))
-              (append agent-shell-nono--session-approvals
-                      agent-shell-nono--persisted-grants
-                      agent-shell-nono-default-approvals
-                      (when agent-shell-nono-podman
-                        agent-shell-nono-podman-approvals)))))
-
-(defun agent-shell-nono--record-grant (path access)
-  "Remember PATH ACCESS for BUFFER and persist it to .dir-locals-2.el.
-Grants already auto-approved in every session are not persisted.
-PATH may be relative to the session directory."
-  (cl-pushnew (cons (expand-file-name path) (downcase access))
-              agent-shell-nono--session-approvals
-              :test #'equal)
-  (agent-shell-nono--persist-grant path access))
-
-(defun agent-shell-nono--approval-ask (entry)
-  "Surface approval ENTRY as an approval prompt in its agent-shell session."
-  (let* ((process (plist-get entry :process))
-         (request (plist-get entry :request))
-         (buffer (plist-get entry :buffer))
-         (path (map-elt request :path))
-         (access (or (map-elt request :access) "Read"))
-         (answer
-          (cond
-           ;; nono already gave up and closed the connection.
-           ((not (process-live-p process)) nil)
-           ((not (buffer-live-p buffer)) ?n)
-           ((agent-shell-nono--auto-approved-p buffer path access) 'auto)
-           (t
-            (with-current-buffer buffer
-              (when-let* ((window (get-buffer-window buffer 'visible)))
-                (select-window window 'norecord))
-              (ding)
-              (let ((char (read-char-from-minibuffer
-                           (format (concat "[nono:%s] allow %s access to %s "
-                                           "(pid %s)? y / n / "
-                                           "a(lways for this directory) / "
-                                           "e(dit path): ")
-                                   (buffer-name buffer) (downcase access) path
-                                   (or (map-elt request :child_pid) "?"))
-                           (list ?y ?n ?a ?e))))
-                ;; `e': answer for a path typed in the minibuffer
-                ;; instead, e.g. a parent directory to grant
-                ;; permanently.  An edited path is granted once; `a'
-                ;; persists it like the original path would.
-                (when (eq char ?e)
-                  (setq path
-                        (expand-file-name
-                         (read-directory-name
-                          (format "[nono] grant %s access to (parent dir ok): "
-                                  (downcase access))
-                          nil (or path default-directory) t))
-                        char
-                        (read-char-from-minibuffer
-                         (format "[nono] allow %s access to %s (edited)? y / n / a: "
-                                 (downcase access) path)
-                         (list ?y ?n ?a))))
-                char))))))
-    (cond
-     ;; Already covered by this session's answers, persisted grants, the
-     ;; global defaults or the podman set: grant, but never persist, so a
-     ;; globally-approved grant never leaks into a directory-local file.
-     ((eq answer 'auto)
-      (agent-shell-nono--approval-reply process "{\"decision\":\"grant\"}"))
-     ((eq answer ?a)
-      (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (agent-shell-nono--record-grant path access)))
-      (agent-shell-nono--approval-reply process "{\"decision\":\"grant\"}"))
-     ((eq answer ?y)
-      (agent-shell-nono--approval-reply process "{\"decision\":\"grant\"}"))
-     (t
-      (agent-shell-nono--approval-reply process "{\"decision\":\"deny\"}")))
-    (run-with-idle-timer 0 nil #'agent-shell-nono--approval-drain)))
-
-;;; Generated profiles.
-
-(defun agent-shell-nono--profile-directory ()
-  "Return the directory for generated profiles, creating it if needed."
-  (let ((dir (expand-file-name agent-shell-nono-generated-profile-directory)))
-    (unless (file-directory-p dir)
-      (make-directory dir t))
-    dir))
-
-(defun agent-shell-nono--purge-dead-sessions ()
-  "Drop approval-session registrations whose buffer is gone."
-  (maphash (lambda (token buffer)
-             (unless (buffer-live-p buffer)
-               (remhash token agent-shell-nono--approval-sessions)))
-           agent-shell-nono--approval-sessions))
-
-(defun agent-shell-nono--prune-generated-profiles ()
-  "Delete generated profile files untouched for more than a week."
-  (let ((dir agent-shell-nono-generated-profile-directory))
-    (when (file-directory-p dir)
-      (dolist (file (directory-files dir t "agent-shell-.*\\.json\\'"))
-        (let ((age (- (float-time)
-                      (float-time
-                       (file-attribute-modification-time
-                        (file-attributes file))))))
-          (when (> age (* 7 24 3600))
-            (ignore-errors (delete-file file))))))))
-
-(defun agent-shell-nono--linux-overrides (approval-url ssh-socket)
-  "Build the linux platform override for APPROVAL-URL and SSH-SOCKET."
-  (let ((sockets
-         (append
-          (when (getenv "XDG_RUNTIME_DIR")
-            (mapcar (lambda (socket-name)
-                      (format "$XDG_RUNTIME_DIR/%s" socket-name))
-                    agent-shell-nono-wayland-sockets))
-          (when (and agent-shell-nono-pulse-audio
-                     (getenv "XDG_RUNTIME_DIR"))
-            (list "$XDG_RUNTIME_DIR/pulse/native"))
-          (when ssh-socket (list ssh-socket))))
-        (set-vars (list))
-        overrides)
-    (when sockets
-      (setq overrides
-            (append overrides (list :filesystem
-                                    (list :unix_socket
-                                          (vconcat sockets))))))
-    ;; X11 is intentionally untouched: DISPLAY/XAUTHORITY are inherited
-    ;; so X clients work once ~/.Xauthority is approved.
-    (when ssh-socket
-      (setq set-vars
-            (append set-vars
-                    (list
-                     :SSH_AUTH_SOCK ssh-socket
-                     :GIT_SSH_COMMAND
-                     (concat "/usr/bin/ssh -F /dev/null"
-                               " -o IdentityFile=none -o BatchMode=yes"
-                               " -o StrictHostKeyChecking=yes"
-                               " -o ForwardAgent=no"
-                               " -o UpdateHostKeys=no")))))
-    (when set-vars
-      (setq overrides
-            (append overrides
-                    (list :environment (list :set_vars set-vars)))))
-    (when approval-url
-      (setq overrides
-            (append
-             overrides
-             (list :security
-                   `(:capability_elevation t
-                     :approval_backends
-                     (:agent-shell (:type "webhook" :url ,approval-url
-                                          :timeout_secs
-                                          ,agent-shell-nono-approval-timeout-secs))
-                     :approval_defaults (:backend "agent-shell"))))))
-    overrides))
-
-(defun agent-shell-nono--profile-spec (approval-url ssh-socket)
-  "Build the nono profile spec for APPROVAL-URL and SSH-SOCKET."
-  (let* ((linux (agent-shell-nono--linux-overrides approval-url ssh-socket)))
-    (append
-     (list
-      :extends "default"
-      :meta (list :name "agent-shell-session"
-                  :description
-                  "Generated agent-shell sandbox: system tools readable, X11 gated by ~/.Xauthority approval, Wayland allowed")
-      :workdir (list :access "readwrite")
-      :network (append
-                (list :block (if agent-shell-nono-network-block t :false))
-                (when agent-shell-nono-allow-domains
-                  (list :allow_domain
-                        (vconcat agent-shell-nono-allow-domains))))
-      :security (list :wsl2_proxy_policy "error")
-      :filesystem (list
-                   :allow (vconcat agent-shell-nono-workspace-write-paths
-                                   (when (and agent-shell-nono-podman
-                                              (agent-shell-nono--native-linux-p))
-                                     agent-shell-nono-podman-write-paths))
-                   :read (vconcat agent-shell-nono-system-read-paths
-                                  agent-shell-nono-user-read-paths)
-                   :read_file (vconcat agent-shell-nono-read-file-paths
-                                      '("$HOME/.ssh/known_hosts"))
-                   :write []
-                   :write_file (vconcat agent-shell-nono-write-file-paths)
-                   :deny (vconcat agent-shell-nono-extra-deny-paths)
-                   :bypass_protection
-                   (vconcat agent-shell-nono-bypass-protection-paths))
-      )
-     (when linux (list :platform_overrides (list :linux linux)))
-     (when agent-shell-nono-allow-gpu (list :allow_gpu t)))))
-
-(defun agent-shell-nono--generate-profile ()
-  "Write the profile for the current agent buffer; return its path.
-Regenerated on every launch so customization changes take effect on
-the next launch of a session; approvals never enter the profile."
-  (let* ((dir (agent-shell-nono--profile-directory))
-         (name (format "agent-shell-%d-%d" (emacs-pid)
-                       (cl-incf agent-shell-nono--launch-counter)))
-         (file (expand-file-name (format "%s.json" name) dir))
-         (approval-url
-          (when (agent-shell-nono--elevation-available-p)
-            (format "http://127.0.0.1:%d/approve/%s"
-                    (agent-shell-nono--approval-server)
-                    (agent-shell-nono--session-token-ensure))))
-         (ssh-socket
-          (when (and agent-shell-nono-ssh-agent
-                     (agent-shell-nono--native-linux-p))
-            (agent-shell-nono--ensure-ssh-agent)))
-         (spec (agent-shell-nono--profile-spec approval-url ssh-socket)))
-    (with-temp-file file
-      (insert (json-serialize spec) "\n"))
-    (setq agent-shell-nono--session-profile-file file)
-    file))
-
-;;; Launch.
+;;;###autoload
+(define-minor-mode agent-shell-nono-mode
+  "Ask per-session nono sandbox questions for agent launches.
+Resource limits via systemd-run are applied regardless of this mode.
+Turning the mode off leaves the systemd-run prefix in place."
+  :global t
+  :lighter " AS-Nono"
+  :group 'agent-shell-utils
+  (when agent-shell-nono-mode
+    (unless (eq agent-shell-command-prefix #'agent-shell-nono-command-prefix)
+      (setq agent-shell-command-prefix #'agent-shell-nono-command-prefix))))
 
 ;;;###autoload
 (defun agent-shell-nono-command-prefix (buffer)
-  "Return the nono launch prefix for agent BUFFER.
-Generates the session profile, applies nono-enforced resource limits
-(Linux), and wraps the command with `nono run'.  Remote processes are
-left unwrapped.  A missing nono binary is an error."
-  (with-current-buffer buffer
-    (if (file-remote-p default-directory)
-        (progn
-          (message "The nono prefix supports local agent processes only")
-          nil)
-      (when agent-shell-nono-enabled
-        (let ((nono (or (executable-find "nono")
-                        (user-error
-                         "Nono is required; install it, e.g. `mise use -g nono@latest'")))
-              (profile (agent-shell-nono--generate-profile)))
-          (append
-           (agent-shell-nono--resource-wrapper)
-           (list nono "--silent" "run"
-                 "--profile" profile
-                 "--workdir" (expand-file-name default-directory)
-                 "--allow-cwd")
-           (list "--no-rollback" "--no-rollback-prompt"
-                 "--startup-timeout" "0" "--")))))))
+  "Return the launch prefix for agent BUFFER.
+Always wraps in a resource-bounding systemd-run scope; when
+`agent-shell-nono-mode' is on, additionally asks the session policy
+questions and wraps in `nono run'.  Remote agents are left unwrapped."
+  (unless (file-remote-p (buffer-local-value 'default-directory buffer))
+    (let ((nono-args
+           (when agent-shell-nono-mode
+             (condition-case err
+                 (with-current-buffer buffer
+                   (agent-shell-nono--ask-session buffer)
+                   ;; Full network + full filesystem gains nothing from
+                   ;; nono beyond what systemd-run already gives us.
+                   (unless (and (eq agent-shell-nono--session-network 'all)
+                                (eq agent-shell-nono--session-fs 'full))
+                     (list (or (executable-find "nono")
+                               (user-error "nono not found; install it, e.g. `mise use -g nono@latest'"))
+                           "--silent" "run"
+                           "--profile" (agent-shell-nono--generate-profile buffer)
+                           "--workdir" (expand-file-name default-directory)
+                           "--allow-cwd"
+                           "--no-rollback" "--no-rollback-prompt"
+                           "--startup-timeout" "0" "--")))
+               (user-error
+                (message "[nono] sandbox skipped: %s" (error-message-string err))
+                nil)))))
+      (append (agent-shell-nono--resource-wrapper) nono-args))))
 
 (defun agent-shell-nono--cleanup-buffer ()
-  "Remove this buffer's generated profile and approval registration."
-  (when agent-shell-nono--session-token
-    (remhash agent-shell-nono--session-token
-             agent-shell-nono--approval-sessions))
+  "Delete this buffer's generated profile."
   (when (and agent-shell-nono--session-profile-file
              (file-exists-p agent-shell-nono--session-profile-file))
     (ignore-errors (delete-file agent-shell-nono--session-profile-file))))
 
-;;;###autoload
-(define-minor-mode agent-shell-nono-mode
-  "Launch agents with nono using per-session generated profiles."
-  :global t
-  :lighter " AS-Nono"
-  :group 'agent-shell-utils
-  (if agent-shell-nono-mode
-      (progn
-        (unless (eq agent-shell-command-prefix #'agent-shell-nono-command-prefix)
-          (setq agent-shell-nono--previous-command-prefix agent-shell-command-prefix
-                agent-shell-command-prefix #'agent-shell-nono-command-prefix))
-        (add-hook 'kill-buffer-hook #'agent-shell-nono--cleanup-buffer)
-        (agent-shell-nono--prune-generated-profiles)
-        (agent-shell-nono--purge-dead-sessions))
-    (when (eq agent-shell-command-prefix #'agent-shell-nono-command-prefix)
-      (setq agent-shell-command-prefix agent-shell-nono--previous-command-prefix))
-    (remove-hook 'kill-buffer-hook #'agent-shell-nono--cleanup-buffer)
-    (when (and agent-shell-nono--approval-server
-               (process-live-p agent-shell-nono--approval-server))
-      (delete-process agent-shell-nono--approval-server))
-    (setq agent-shell-nono--approval-server nil
-          agent-shell-nono--approval-port nil)))
+(add-hook 'kill-buffer-hook #'agent-shell-nono--cleanup-buffer)
 
 (provide 'agent-shell-nono)
 

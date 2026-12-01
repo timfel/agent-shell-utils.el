@@ -87,10 +87,10 @@ If no issues are marked in `*Jira Issues*', emit a message and do nothing.
 ;;; Generated autoloads from agent-shell-nono.el
 
 (autoload 'agent-shell-nono-command-prefix "agent-shell-nono"
-"Return the nono launch prefix for agent BUFFER.
-Generates the session profile, applies nono-enforced resource limits
-(Linux), and wraps the command with `nono run'.  Remote processes are
-left unwrapped.  A missing nono binary is an error.
+"Return the launch prefix for agent BUFFER.
+Always wraps in a resource-bounding systemd-run scope; when
+`agent-shell-nono-mode' is on, additionally asks the session policy
+questions and wraps in `nono run'.  Remote agents are left unwrapped.
 
 (fn BUFFER)")
 (defvar agent-shell-nono-mode nil
@@ -102,7 +102,7 @@ either customize it (see the info node `Easy Customization')
 or call the function `agent-shell-nono-mode'.")
 (custom-autoload 'agent-shell-nono-mode "agent-shell-nono" nil)
 (autoload 'agent-shell-nono-mode "agent-shell-nono"
-"Launch agents with nono using per-session generated profiles.
+"Ask per-session nono sandbox questions for agent launches.
 
 This is a global minor mode.  If called interactively, toggle the
 `Agent-Shell-Nono mode' mode.  If the prefix argument is positive,
