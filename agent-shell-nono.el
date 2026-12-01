@@ -53,15 +53,22 @@
 ;; Wayland stays usable:
 ;; $XDG_RUNTIME_DIR/wayland-* is granted as a Unix socket and
 ;; `agent-shell-nono-allow-gpu' opens render nodes, so graphical
-;; (Wayland) applications work.
+;; (Wayland) applications work.  Rootless podman is likewise usable by
+;; default: `agent-shell-nono-podman' auto-approves its runtime trees
+;; under $XDG_RUNTIME_DIR and the container storage under the home
+;; directory (via elevation, matched by prefix, never baked into the
+;; baseline, which cannot re-allow a child under a read-only parent).
 ;;
 ;; On native Linux, capability elevation is enabled.  File accesses
 ;; outside the generated grant set are escalated to Emacs instead of a
 ;; terminal prompt: nono's supervisor POSTs each request to a tiny
 ;; loopback HTTP server implemented in this file, which surfaces a
 ;; yes/no approval prompt scoped to the owning agent-shell buffer.
-;; Answering `a' additionally adds the path to the generated profile,
-;; so subsequent launches of that agent session include it directly.
+;; Answering `a' additionally records the path in .dir-locals-2.el (not
+;; committed, never in the generated profile), so later elevation
+;; requests for it auto-approve.  Grants already auto-approved in every
+;; session (`agent-shell-nono-default-approvals',
+;; `agent-shell-nono-podman-approvals') are never written back there.
 
 ;;; Code:
 
@@ -364,13 +371,45 @@ reads already fail at the kernel level."
     ("$HOME/.pi/agent/models.json" . "read"))
   "(PATH . ACCESS) grants auto-approved in every session, never in the profile.
 ACCESS is \"read\", \"write\" or \"readwrite\".  Like the persisted
-.dir-locals.el grants these only auto-approve nono elevation
+.dir-locals-2.el grants these only auto-approve nono elevation
 requests; they are deliberately absent from the generated Landlock
 baseline, which cannot re-allow a path inside a denied parent.  Use
 this for paths every agent needs.  The default grants read access to
 ~/.local/share/: the default profile denies ~/.local/share/keyrings
 inside it, so a baseline rule would conflict and nono would refuse to
-start.  Paths may contain ~ or $VARs."
+start.  Paths may contain ~ or $VARs.  Entries here are NEVER written
+back to a directory-local file: `agent-shell-nono--persist-grant'
+skips any grant already covered by this list."
+  :type '(repeat (cons (string :tag "Path")
+                       (choice (const "read")
+                               (const "write")
+                               (const "readwrite"))))
+  :group 'agent-shell-utils)
+
+(defcustom agent-shell-nono-podman t
+  "When non-nil, auto-approve rootless podman paths in every session.
+Grants the podman runtime trees under $XDG_RUNTIME_DIR and the
+container storage and config directories under the user's home through
+the same elevation auto-approval mechanism used for ~/.local/share/.
+These parents are read-only or not Landlock-re-allowable, so the
+grants are elevated per request and matched by prefix, never baked
+into the generated Landlock baseline.  Set nil to require an
+interactive approval before an agent can reach container state."
+  :type 'boolean
+  :group 'agent-shell-utils)
+
+(defcustom agent-shell-nono-podman-approvals
+  '(("$XDG_RUNTIME_DIR/libpod" . "readwrite")
+    ("$XDG_RUNTIME_DIR/podman" . "readwrite")
+    ("$XDG_RUNTIME_DIR/containers" . "readwrite")
+    ("$HOME/.local/share/containers" . "readwrite")
+    ("$HOME/.config/containers" . "readwrite"))
+  "Rootless podman trees auto-approved when `agent-shell-nono-podman' is set.
+(PATH . ACCESS) pairs default-approved exactly like
+`agent-shell-nono-default-approvals': elevation requests under these
+paths are granted without prompting and matched by prefix (a grant on
+a directory covers everything below it).  Never baked into the profile
+nor persisted to a directory-local file."
   :type '(repeat (cons (string :tag "Path")
                        (choice (const "read")
                                (const "write")
@@ -406,10 +445,11 @@ start.  Paths may contain ~ or $VARs."
 Answering an approval with `a' fills this list (matching later
 requests auto-approve) and additionally persists the grant via
 `agent-shell-nono-extra-grants' in the session directory's
-.dir-locals.el.  Never baked into the generated profile.")
+.dir-locals-2.el (unless already auto-approved in every session).
+Never baked into the generated profile.")
 
 (defvar-local agent-shell-nono--persisted-grants nil
-  "Grants loaded once from .dir-locals.el files above the session dir.
+  "Grants loaded once from directory-local files above the session dir.
 Used only to auto-approve matching nono elevation requests; never
 baked into the generated Landlock profile, where they could overlap
 the default allow/deny policy and make nono refuse to start.")
@@ -417,9 +457,10 @@ the default allow/deny policy and make nono refuse to start.")
 (defvar agent-shell-nono-extra-grants nil
   "Directory-local (PATH . ACCESS) nono grants, written by answering `a'.
 ACCESS is \"read\", \"write\" or \"readwrite\".  Meant to be set through
-.dir-locals.el: `agent-shell-nono--approval-ask' appends grants there
-when you approve permanently, and loaded back on later launches into
-`agent-shell-nono--persisted-grants'.  Like `agent-shell-nono-default-approvals'
+.dir-locals-2.el (not committed): `agent-shell-nono--approval-ask'
+appends grants there when you approve permanently, and loads them back
+on later launches into `agent-shell-nono--persisted-grants'.  Like
+`agent-shell-nono-default-approvals'
 these only auto-approve matching nono elevation requests; they are
 intentionally NOT baked into the generated profile: Landlock cannot
 re-allow a path inside a denied parent (or deny one inside an allowed
@@ -439,7 +480,8 @@ refuse to start.")
      #'agent-shell-nono--safe-extra-grants-p)
 
 (defun agent-shell-nono--dir-locals-file-grants (file)
-  "Return the grant pairs stored for this package in the .dir-locals.el FILE."
+  "Return the grant pairs stored for this package in the directory-local FILE."
+
   (let ((grants nil))
     (dolist (entry (ignore-errors
                      (with-temp-buffer
@@ -453,22 +495,59 @@ refuse to start.")
     (nreverse grants)))
 
 (defun agent-shell-nono--dir-locals-grants ()
-  "Collect persisted grants from .dir-locals.el files above the session dir."
+  "Collect persisted grants from .dir-locals.el and .dir-locals-2.el files.
+Walks the directory tree above the session directory, reading both
+.dir-locals.el and .dir-locals-2.el in each visited directory."
   (let ((dir (file-name-as-directory (expand-file-name default-directory)))
         (grants nil))
     (while (and (stringp dir) (not (equal dir "/")))
-      (let ((file (expand-file-name ".dir-locals.el" dir)))
-        (when (file-exists-p file)
-          (dolist (grant (agent-shell-nono--dir-locals-file-grants file))
-            (unless (member grant grants)
-              (push grant grants)))))
+      (dolist (name (list ".dir-locals.el" ".dir-locals-2.el"))
+        (let ((file (expand-file-name name dir)))
+          (when (file-exists-p file)
+            (dolist (grant (agent-shell-nono--dir-locals-file-grants file))
+              (unless (member grant grants)
+                (push grant grants))))))
       (setq dir (file-name-directory (directory-file-name dir))))
     (nreverse grants)))
 
+(defun agent-shell-nono--grant-covers-p (grant path access)
+  "Non-nil when GRANT (PATH . ACCESS) covers PATH requesting ACCESS.
+PATH is absolute.  A grant whose PATH is a directory covers every path
+beneath it (prefix match); a grant on a single file covers only that
+file.  Access \"readwrite\" covers read and write requests, otherwise
+the grant must name the requested access exactly."
+  (let ((gpath (expand-file-name (substitute-in-file-name (car grant))))
+        (gaccess (downcase (or (cdr grant) "read")))
+        (p (expand-file-name path))
+        (a (downcase access)))
+    (and (or (equal gaccess "readwrite") (equal gaccess a))
+         (or (equal p gpath)
+             (file-in-directory-p p gpath)))))
+
+(defun agent-shell-nono--globally-approved-p (path access)
+  "Non-nil when PATH ACCESS is auto-approved in every session.
+Covers `agent-shell-nono-default-approvals' and, when
+`agent-shell-nono-podman' is non-nil, `agent-shell-nono-podman-approvals'.
+`agent-shell-nono--persist-grant' uses this to keep such grants out of
+the directory-local file: they need no per-directory persistence."
+  (seq-find (lambda (grant)
+              (agent-shell-nono--grant-covers-p grant
+                                                (expand-file-name path)
+                                                (downcase access)))
+            (append agent-shell-nono-default-approvals
+                    (when agent-shell-nono-podman
+                      agent-shell-nono-podman-approvals))))
+
 (defun agent-shell-nono--persist-grant (path access)
-  "Append grant PATH ACCESS to agent-shell-nono-extra-grants in .dir-locals.el."
-  (let ((file (expand-file-name ".dir-locals.el"))
-        (grant (cons (expand-file-name path) (downcase access))))
+  "Append grant PATH ACCESS to extra-grants in .dir-locals-2.el.
+Grants already covered by `agent-shell-nono-default-approvals' or
+`agent-shell-nono-podman-approvals' are auto-approved in every session
+and are never written to the file."
+  (if (agent-shell-nono--globally-approved-p path access)
+      (message "[nono] %s (%s) is auto-approved globally, not persisted"
+               (abbreviate-file-name (expand-file-name path)) (downcase access))
+    (let ((file (expand-file-name ".dir-locals-2.el"))
+          (grant (cons (expand-file-name path) (downcase access))))
     (condition-case-unless-debug err
         (let* ((data (when (file-exists-p file)
                        (with-temp-buffer
@@ -493,7 +572,7 @@ refuse to start.")
                    (car grant) (cdr grant) (abbreviate-file-name file)))
       (error
        (message "[nono] could not persist grant to %s: %s"
-                file (error-message-string err))))))
+                file (error-message-string err)))))))
 
 ;;; Platform helpers.
 
@@ -757,27 +836,26 @@ belongs to Emacs, not to an agent sandbox or systemd service."
 (defun agent-shell-nono--auto-approved-p (buffer path access)
   "Non-nil when BUFFER already auto-approves PATH and ACCESS.
 Covers this session's `a' answers, grants persisted in
-.dir-locals.el files above the session directory, and
-`agent-shell-nono-default-approvals'.
-
-shortcut: matching is exact-path, a grant on a parent dir does
-not auto-approve requests for paths below it; upgrade to a prefix
-match when that gets annoying."
+.dir-locals.el/.dir-locals-2.el above the session directory,
+`agent-shell-nono-default-approvals', and -- when
+`agent-shell-nono-podman' is non-nil -- `agent-shell-nono-podman-approvals'.
+Matching is by prefix: a grant on a directory auto-approves every path
+below it, and a \"readwrite\" grant covers read and write requests."
   (with-current-buffer buffer
     (unless agent-shell-nono--persisted-grants
       (setq agent-shell-nono--persisted-grants
             (agent-shell-nono--dir-locals-grants)))
-    (member (cons path (downcase access))
-            (mapcar (lambda (pair)
-                      (cons (expand-file-name
-                             (substitute-in-file-name (car pair)))
-                            (cdr pair)))
-                    (append agent-shell-nono--session-approvals
-                            agent-shell-nono--persisted-grants
-                            agent-shell-nono-default-approvals)))))
+    (seq-find (lambda (grant)
+                (agent-shell-nono--grant-covers-p grant path access))
+              (append agent-shell-nono--session-approvals
+                      agent-shell-nono--persisted-grants
+                      agent-shell-nono-default-approvals
+                      (when agent-shell-nono-podman
+                        agent-shell-nono-podman-approvals)))))
 
 (defun agent-shell-nono--record-grant (path access)
-  "Remember PATH ACCESS for BUFFER and persist it to .dir-locals.el.
+  "Remember PATH ACCESS for BUFFER and persist it to .dir-locals-2.el.
+Grants already auto-approved in every session are not persisted.
 PATH may be relative to the session directory."
   (cl-pushnew (cons (expand-file-name path) (downcase access))
               agent-shell-nono--session-approvals
@@ -796,7 +874,7 @@ PATH may be relative to the session directory."
            ;; nono already gave up and closed the connection.
            ((not (process-live-p process)) nil)
            ((not (buffer-live-p buffer)) ?n)
-           ((agent-shell-nono--auto-approved-p buffer path access) ?a)
+           ((agent-shell-nono--auto-approved-p buffer path access) 'auto)
            (t
             (with-current-buffer buffer
               (when-let* ((window (get-buffer-window buffer 'visible)))
@@ -828,6 +906,11 @@ PATH may be relative to the session directory."
                          (list ?y ?n ?a))))
                 char))))))
     (cond
+     ;; Already covered by this session's answers, persisted grants, the
+     ;; global defaults or the podman set: grant, but never persist, so a
+     ;; globally-approved grant never leaks into a directory-local file.
+     ((eq answer 'auto)
+      (agent-shell-nono--approval-reply process "{\"decision\":\"grant\"}"))
      ((eq answer ?a)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
