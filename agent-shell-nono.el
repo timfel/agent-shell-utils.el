@@ -54,10 +54,12 @@
 ;; $XDG_RUNTIME_DIR/wayland-* is granted as a Unix socket and
 ;; `agent-shell-nono-allow-gpu' opens render nodes, so graphical
 ;; (Wayland) applications work.  Rootless podman is likewise usable by
-;; default: `agent-shell-nono-podman' auto-approves its runtime trees
-;; under $XDG_RUNTIME_DIR and the container storage under the home
-;; directory (via elevation, matched by prefix, never baked into the
-;; baseline, which cannot re-allow a child under a read-only parent).
+;; default (`agent-shell-nono-podman').  Its $XDG_RUNTIME_DIR runtime
+;; trees sit under a read-only parent, where Landlock denies a write
+;; WITHOUT escalating it, so they are baked read-write into the profile
+;; (`agent-shell-nono-podman-write-paths'); the home container storage
+;; and config lie outside the grant set, so they are auto-approved via
+;; elevation (`agent-shell-nono-podman-approvals').
 ;;
 ;; On native Linux, capability elevation is enabled.  File accesses
 ;; outside the generated grant set are escalated to Emacs instead of a
@@ -387,29 +389,42 @@ skips any grant already covered by this list."
   :group 'agent-shell-utils)
 
 (defcustom agent-shell-nono-podman t
-  "When non-nil, auto-approve rootless podman paths in every session.
-Grants the podman runtime trees under $XDG_RUNTIME_DIR and the
-container storage and config directories under the user's home through
-the same elevation auto-approval mechanism used for ~/.local/share/.
-These parents are read-only or not Landlock-re-allowable, so the
-grants are elevated per request and matched by prefix, never baked
-into the generated Landlock baseline.  Set nil to require an
+  "When non-nil, let agents run rootless podman by default.
+The $XDG_RUNTIME_DIR runtime trees (libpod, podman, containers) live
+under a read-granted parent, so Landlock denies a write there WITHOUT
+escalating it (only accesses outside the grant set escalate); they are
+therefore baked into the generated profile as read-write via
+`agent-shell-nono-podman-write-paths'.  The container storage and
+config directories under the home directory lie outside the grant set,
+so they are auto-approved via elevation instead
+(`agent-shell-nono-podman-approvals').  Set nil to require an
 interactive approval before an agent can reach container state."
   :type 'boolean
   :group 'agent-shell-utils)
 
+(defcustom agent-shell-nono-podman-write-paths
+  '("$XDG_RUNTIME_DIR/libpod"
+    "$XDG_RUNTIME_DIR/podman"
+    "$XDG_RUNTIME_DIR/containers")
+  "Podman runtime directories baked read-write into the profile baseline.
+Used on native Linux when `agent-shell-nono-podman' is non-nil.  Their
+parent $XDG_RUNTIME_DIR is granted read-only, and Landlock cannot
+escalate a write inside an already-granted (read) directory, so these
+must be baked as read-write grants rather than routed through
+approval.  Like /tmp and /dev/shm, a read-write child under a
+read-only parent is accepted by nono."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
+
 (defcustom agent-shell-nono-podman-approvals
-  '(("$XDG_RUNTIME_DIR/libpod" . "readwrite")
-    ("$XDG_RUNTIME_DIR/podman" . "readwrite")
-    ("$XDG_RUNTIME_DIR/containers" . "readwrite")
-    ("$HOME/.local/share/containers" . "readwrite")
+  '(("$HOME/.local/share/containers" . "readwrite")
     ("$HOME/.config/containers" . "readwrite"))
-  "Rootless podman trees auto-approved when `agent-shell-nono-podman' is set.
+  "Home container trees auto-approved when `agent-shell-nono-podman' is set.
 (PATH . ACCESS) pairs default-approved exactly like
-`agent-shell-nono-default-approvals': elevation requests under these
-paths are granted without prompting and matched by prefix (a grant on
-a directory covers everything below it).  Never baked into the profile
-nor persisted to a directory-local file."
+`agent-shell-nono-default-approvals': they sit outside the grant set,
+so elevation fires and matching requests are granted without prompting
+(prefix match: a directory covers everything below it).  Never baked
+into the profile nor persisted to a directory-local file."
   :type '(repeat (cons (string :tag "Path")
                        (choice (const "read")
                                (const "write")
@@ -1016,7 +1031,10 @@ PATH may be relative to the session directory."
                         (vconcat agent-shell-nono-allow-domains))))
       :security (list :wsl2_proxy_policy "error")
       :filesystem (list
-                   :allow (vconcat agent-shell-nono-workspace-write-paths)
+                   :allow (vconcat agent-shell-nono-workspace-write-paths
+                                   (when (and agent-shell-nono-podman
+                                              (agent-shell-nono--native-linux-p))
+                                     agent-shell-nono-podman-write-paths))
                    :read (vconcat agent-shell-nono-system-read-paths
                                   agent-shell-nono-user-read-paths)
                    :read_file (vconcat agent-shell-nono-read-file-paths
