@@ -76,7 +76,9 @@ only; nil disables the memory cap."
 (defvar-local agent-shell-nono--session-network nil
   "Per-session network answer: nil (not asked), or block, get, all.")
 (defvar-local agent-shell-nono--session-fs nil
-  "Per-session filesystem answer: nil (not asked), or restricted, full.")
+  "Per-session filesystem answer: nil (not asked), or restricted, full.
+`full' still gets the shared read baseline profile; it simply adds no
+write or socket restrictions on top.")
 (defvar-local agent-shell-nono--session-profile-file nil
   "Generated nono profile file last used for this agent buffer.")
 
@@ -166,13 +168,11 @@ list and from `agent-shell-nono-full-access-domains' is denied."
 shortcut: nono can only L7-filter allowlisted domains, not globally, so
 the GET choice IS the allowlist (agent-shell-nono-get-only-domains) plus
 full-method exemptions for the model APIs
-(`agent-shell-nono-full-access-domains') and all of localhost."
+(`agent-shell-nono-full-access-domains').
+Returns the network section only; the isolated-namespace localhost
+comes from `agent-shell-nono--profile-spec'."
   (list :network
-        ;; Localhost fully open (webapp dev): loopback connects/binds
-        ;; bypass the proxy's L7 filter, all methods work; nono keeps
-        ;; its own proxy port out of reach.
-        (list :open_port_range (vector (vector 1 65535))
-              :allow_domain
+        (list :allow_domain
               (vconcat
                (append
                 (mapcar (lambda (domain)
@@ -186,55 +186,118 @@ full-method exemptions for the model APIs
                                 (vector (list :method "*" :path "/**"))))
                         agent-shell-nono-full-access-domains))))))
 
-(defcustom agent-shell-nono-restricted-read-paths
-  '("$HOME/.local/bin" "$HOME/.local/share/mise" "$HOME/.local/share/uv"
-    "$HOME/.npm" "$HOME/.bun" "$HOME/.deno" "$HOME/.cargo" "$HOME/.rustup"
-    "$HOME/.nvm" "$HOME/.pyenv" "$HOME/.sdkman" "$HOME/.m2" "$HOME/.gradle"
-    "$HOME/.agents" "$HOME/.config/git"
-    ;; $HOME/.pi/agent/models.json symlinks here; Landlock checks the
-    ;; resolved target, so symlinked configs need their real home granted.
-    "$HOME/dotfiles/.pi/agent")
-  "Home directories granted read-only in the restricted filesystem profile.
+(defcustom agent-shell-nono-read-paths
+  '("$HOME/dotfiles"
+    ;; ~/.local without state/ (hosts nono's protected state root);
+    ;; the share/* glob grants every child except the required-deny
+    ;; keyrings dir, and keyring secrets stay reachable through the
+    ;; unsandboxed Secret Service daemon over the session-bus socket.
+    "$HOME/.local/bin" "$HOME/.local/share/*"
+    "$HOME/.agents" "$HOME/.cache" "$HOME/.cargo" "$HOME/.bun" "$HOME/.deno"
+    "$HOME/.bundle" "$HOME/.npm" "$HOME/.nvm" "$HOME/.pyenv" "$HOME/.rustup"
+    "$HOME/.sdkman" "$HOME/.m2" "$HOME/.gradle" "$HOME/.mx" "$HOME/.eclipse"
+    "$HOME/.cline" "$HOME/.codex" "$HOME/.hermes" "$HOME/.ol"
+    "$HOME/.opencode" "$HOME/.pi"
+    "$HOME/bin" "$HOME/dev" "$HOME/dotfiles/bin" "$HOME/.config/gh"
+    "$HOME/.config/git" "$HOME/.config/mise" "$HOME/.config/goose"
+    "$HOME/.config/opencode" "$HOME/.local/share/flatpak/exports"
+    "$HOME/.local/share/fonts" "$HOME/.local/state/gh")
+  "Directories granted read-only in every generated nono profile.
 nono's `default' profile does not make the home directory readable, so
-without these the mise/node toolchain hosting pi-acp cannot be executed
-(exit 127) and pi cannot load its auth/models under ~/.pi (dies at
-session/new).  Add toolchain or dotfile directories your agents must
-read here; symlinked files need their resolved target's directory here
-(Landlock checks through symlinks).  Never a directory containing
-~/.local/share/keyrings, which the default profile denies and which
-would make nono refuse the profile."
+without these the mise/node toolchain hosting pi-acp cannot be
+executed (exit 127), git cannot read ~/.gitignore, and agents lose
+their configs mid-task.  Symlinked files need their resolved target's
+directory here (Landlock checks through symlinks)."
   :type '(repeat string)
   :group 'agent-shell-utils)
 
-(defun agent-shell-nono--restricted-filesystem ()
-  "Nono filesystem profile: CWD + /tmp writable, rest mostly read-only.
-Extends nono's built-in `default' profile (system paths readable,
-credentials and shell history denied); Landlock cannot grant read over
-nono's protected state roots, which rules out a bare \"read /\".
-X11, Wayland and PulseAudio sockets stay reachable; podman
-realistically needs the full-access answer."
-  (list :extends "default"
-        :filesystem
-        (list :allow (vector "/tmp" "/dev/shm" "$HOME/.pi")
-              :read (vconcat agent-shell-nono-restricted-read-paths)
-              :read_file (vector "$HOME/.gitconfig"
-                                 "$HOME/.ssh/known_hosts")
-              :unix_socket (vector "$XDG_RUNTIME_DIR/pulse/native")
-              :unix_socket_dir (vector "/tmp/.X11-unix"
-                                       "$XDG_RUNTIME_DIR"))))
+(defcustom agent-shell-nono-read-files
+  '("$HOME/.gitconfig" "$HOME/.gitignore" "$HOME/.hgignore" "$HOME/mc.ini"
+    "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.mavenrc"
+    "$HOME/.screenrc" "$HOME/.tmux.conf" "$HOME/.tmux.bashrc" "$HOME/.vimrc"
+    "$HOME/.irbrc" "$HOME/.gemrc" "$HOME/.pdbrc" "$HOME/.gdbinit"
+    "$HOME/.gdb/graalpy.py" "$HOME/.hgrc" "$HOME/.irbrc" "$HOME/.mambarc"
+    "$HOME/.topazini" "$HOME/.ssh/known_hosts" "$HOME/.config/user-dirs.dirs"
+    "$HOME/.config/kdeglobals" "$HOME/.config/kwinrc" "$HOME/.config/dolphinrc"
+    "$HOME/.local/share/user-places.xbel")
+  "Single files granted read-only in every generated nono profile.
+Most are denied by the default profile's deny groups, which is why
+they also appear in `agent-shell-nono-bypass-protections'."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
+
+(defcustom agent-shell-nono-write-paths
+  '("$HOME/.cache" "$HOME/.npm" "$HOME/.m2" "$HOME/.gradle" "$HOME/.mx"
+    "$HOME/.eclipse" "$HOME/.cline" "$HOME/.codex" "$HOME/.hermes"
+    "$HOME/.ol" "$HOME/.opencode" "$HOME/.config/goose"
+    "$HOME/.config/opencode" "$HOME/.local/share/opencode"
+    "$HOME/.local/state/opencode")
+  "Directories additionally granted read-write under the restricted
+filesystem answer (besides CWD, /tmp, /dev/shm, ~/.pi, ~/.claude):
+tool caches the build tools must write into and agent state dirs."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
+
+(defcustom agent-shell-nono-bypass-protections
+  '("$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.zshrc" "$HOME/.gitignore"
+    "$HOME/.hgignore" "$HOME/.ssh/known_hosts" "$HOME/.config/kdeglobals"
+    "$HOME/.config/kwinrc" "$HOME/.config/dolphinrc"
+    "$HOME/.config/user-dirs.dirs" "$HOME/.local/share/user-places.xbel"
+    "$HOME/.config/mc")
+  "Default-profile deny rules to lift for the grants above.
+Keyrings are deliberately absent: the deny group is required and its
+path cannot coexist with an allowed parent; the Secret Service daemon
+serves the credentials over D-Bus instead."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
+
+(defun agent-shell-nono--filesystem ()
+  "Nono filesystem section: the read baseline everywhere.
+Extends nono's built-in `default' profile; under the restricted
+filesystem answer also CWD + /tmp + ~/.pi + ~/.claude (claude-bridge
+session files) become writable, and X11/Wayland/PulseAudio sockets
+stay reachable.  Landlock cannot grant read over nono's protected
+state roots, which rules out a bare \"read /\"; podman realistically
+needs the full-access answer."
+  (append
+   (list :extends "default")
+   (list :filesystem
+         (append
+          (list :read (vconcat agent-shell-nono-read-paths)
+                :read_file (vconcat agent-shell-nono-read-files)
+                :bypass_protection (vconcat agent-shell-nono-bypass-protections))
+          (when (eq agent-shell-nono--session-fs 'restricted)
+            (list :allow
+                  (vconcat (list "/tmp" "/dev/shm" "$HOME/.pi" "$HOME/.claude")
+                           agent-shell-nono-write-paths)
+                  ;; session-bus socket for the Secret Service daemon
+                  ;; (kwallet / claude-bridge subscription login).
+                  :unix_socket (vector "$XDG_RUNTIME_DIR/pulse/native"
+                                       "$XDG_RUNTIME_DIR/bus")
+                  :unix_socket_dir (vector "/tmp/.X11-unix"
+                                           "$XDG_RUNTIME_DIR")))))))
 
 (defun agent-shell-nono--profile-spec ()
   "Build the nono profile for the current buffer's session answers."
   (append
+   ;; fs=full gets no filesystem section at all: everything readable
+   ;; and writable already; the baseline would restrict it again.
    (when (eq agent-shell-nono--session-fs 'restricted)
-     (agent-shell-nono--restricted-filesystem))
+     (agent-shell-nono--filesystem))
    (list :meta (list :name "agent-shell-session")
          :workdir (list :access "readwrite")
          :allow_gpu t)
    (pcase agent-shell-nono--session-network
      ('block (list :network (list :block t)))
      ('get (agent-shell-nono--get-only-network))
-     (_ nil))))
+     (_ nil))
+   ;; GET-only must route ALL traffic through the proxy (Node clients
+   ;; ignore HTTP(S)_PROXY env vars), which means an isolated network
+   ;; namespace; its own loopback stays fully open for local webapp
+   ;; dev, but note servers the agent starts live on the SANDBOX's
+   ;; localhost, not one you can open in the host's browser.
+   (when (eq agent-shell-nono--session-network 'get)
+     (list :linux (list :isolate (list :network t :loopback t))))))
 
 (defun agent-shell-nono--generate-profile (buffer)
   "Write the nono profile for BUFFER's answers; return its path."
