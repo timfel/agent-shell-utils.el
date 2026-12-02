@@ -186,6 +186,26 @@ full-method exemptions for the model APIs
                                 (vector (list :method "*" :path "/**"))))
                         agent-shell-nono-full-access-domains))))))
 
+(defcustom agent-shell-nono-restricted-read-paths
+  '("$HOME/.local/bin" "$HOME/.local/share/mise" "$HOME/.local/share/uv"
+    "$HOME/.npm" "$HOME/.bun" "$HOME/.deno" "$HOME/.cargo" "$HOME/.rustup"
+    "$HOME/.nvm" "$HOME/.pyenv" "$HOME/.sdkman" "$HOME/.m2" "$HOME/.gradle"
+    "$HOME/.agents" "$HOME/.config/git"
+    ;; $HOME/.pi/agent/models.json symlinks here; Landlock checks the
+    ;; resolved target, so symlinked configs need their real home granted.
+    "$HOME/dotfiles/.pi/agent")
+  "Home directories granted read-only in the restricted filesystem profile.
+nono's `default' profile does not make the home directory readable, so
+without these the mise/node toolchain hosting pi-acp cannot be executed
+(exit 127) and pi cannot load its auth/models under ~/.pi (dies at
+session/new).  Add toolchain or dotfile directories your agents must
+read here; symlinked files need their resolved target's directory here
+(Landlock checks through symlinks).  Never a directory containing
+~/.local/share/keyrings, which the default profile denies and which
+would make nono refuse the profile."
+  :type '(repeat string)
+  :group 'agent-shell-utils)
+
 (defun agent-shell-nono--restricted-filesystem ()
   "Nono filesystem profile: CWD + /tmp writable, rest mostly read-only.
 Extends nono's built-in `default' profile (system paths readable,
@@ -195,7 +215,10 @@ X11, Wayland and PulseAudio sockets stay reachable; podman
 realistically needs the full-access answer."
   (list :extends "default"
         :filesystem
-        (list :allow (vector "/tmp" "/dev/shm")
+        (list :allow (vector "/tmp" "/dev/shm" "$HOME/.pi")
+              :read (vconcat agent-shell-nono-restricted-read-paths)
+              :read_file (vector "$HOME/.gitconfig"
+                                 "$HOME/.ssh/known_hosts")
               :unix_socket (vector "$XDG_RUNTIME_DIR/pulse/native")
               :unix_socket_dir (vector "/tmp/.X11-unix"
                                        "$XDG_RUNTIME_DIR"))))
