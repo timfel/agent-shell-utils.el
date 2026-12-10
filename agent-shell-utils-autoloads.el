@@ -174,6 +174,87 @@ disabled.
 
 (autoload 'agent-shell-utils-unstick "agent-shell-utils"
 "Force the current idle `agent-shell' buffer back to prompt-ready state." t)
+
+
+;;; Generated autoloads from agent-shell-bwrap.el
+
+(autoload 'agent-shell-bwrap-command-prefix "agent-shell-bwrap"
+"Return a command prefix for `agent-shell' BUFFER.
+
+The prefix contains a `systemd-run' wrapper when configured and available.
+When `agent-shell-bwrap-enabled' is non-nil and `bwrap' exists, the prefix
+also creates a bubblewrap filesystem view.
+
+(fn BUFFER)")
+(autoload 'agent-shell-island-command-prefix "agent-shell-bwrap"
+"Like `agent-shell-bwrap-command-prefix' for BUFFER, but an offline island.
+
+(fn BUFFER)")
+(defvar agent-shell-island-mode nil
+"Non-nil if Agent-Shell-Island mode is enabled.
+See the `agent-shell-island-mode' command
+for a description of this minor mode.
+Setting this variable directly does not take effect;
+either customize it (see the info node `Easy Customization')
+or call the function `agent-shell-island-mode'.")
+(custom-autoload 'agent-shell-island-mode "agent-shell-bwrap" nil)
+(autoload 'agent-shell-island-mode "agent-shell-bwrap"
+"Use `agent-shell-island-command-prefix' for `agent-shell' commands.
+
+This is `agent-shell-bwrap-mode' plus private process and network
+namespaces, so `agent-shell' processes get no network access at all and
+cannot see or signal processes outside their own sandbox.  The sandbox
+modes are mutually exclusive: enabling this one turns off
+`agent-shell-bwrap-mode', and disabling it restores whichever prefix was
+active before the sandbox modes.
+
+This is a global minor mode.  If called interactively, toggle the
+`Agent-Shell-Island mode' mode.  If the prefix argument is positive,
+enable the mode, and if it is zero or negative, disable the mode.
+
+If called from Lisp, toggle the mode if ARG is `toggle'.  Enable the
+mode if ARG is nil, omitted, or is a positive number.  Disable the mode
+if ARG is a negative number.
+
+To check whether the minor mode is enabled in the current buffer,
+evaluate `(default-value \\='agent-shell-island-mode)'.
+
+The mode's hook is called both when the mode is enabled and when it is
+disabled.
+
+(fn &optional ARG)" t)
+(defvar agent-shell-bwrap-mode nil
+"Non-nil if Agent-Shell-Bwrap mode is enabled.
+See the `agent-shell-bwrap-mode' command
+for a description of this minor mode.
+Setting this variable directly does not take effect;
+either customize it (see the info node `Easy Customization')
+or call the function `agent-shell-bwrap-mode'.")
+(custom-autoload 'agent-shell-bwrap-mode "agent-shell-bwrap" nil)
+(autoload 'agent-shell-bwrap-mode "agent-shell-bwrap"
+"Use `agent-shell-bwrap-command-prefix' for `agent-shell' commands.
+
+The sandbox modes are mutually exclusive: enabling this one turns off
+`agent-shell-island-mode', and disabling it restores whichever prefix was
+active before the sandbox modes.
+
+This is a global minor mode.  If called interactively, toggle the
+`Agent-Shell-Bwrap mode' mode.  If the prefix argument is positive,
+enable the mode, and if it is zero or negative, disable the mode.
+
+If called from Lisp, toggle the mode if ARG is `toggle'.  Enable the
+mode if ARG is nil, omitted, or is a positive number.  Disable the mode
+if ARG is a negative number.
+
+To check whether the minor mode is enabled in the current buffer,
+evaluate `(default-value \\='agent-shell-bwrap-mode)'.
+
+The mode's hook is called both when the mode is enabled and when it is
+disabled.
+
+(fn &optional ARG)" t)
+(register-definition-prefixes "agent-shell-bwrap" '("agent-shell-bwrap-"))
+
 
 ;;; End of scraped data
 

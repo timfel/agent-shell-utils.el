@@ -16,6 +16,18 @@
 ;; processes.  Enable with `agent-shell-bwrap-mode' or set
 ;; `agent-shell-command-prefix' to `agent-shell-bwrap-command-prefix'.
 
+;; `agent-shell-island-mode' builds the same prefix, but additionally
+;; isolates the process and network namespaces (`--unshare-pid',
+;; `--unshare-net'), so agents in those shells cannot see or signal
+;; processes outside their own command, and have no network access at
+;; all.  Network isolation does not stop AF_UNIX connections, so the
+;; docker and podman sockets are masked there too: the daemon would
+;; reach the network (and the host) anyway.
+
+;; Both modes pass `--not-a-security-boundary': a setup step that
+;; cannot be honoured should degrade the sandbox instead of breaking
+;; the agent shell.
+
 ;;; Code:
 
 (require 'agent-shell)
@@ -91,7 +103,9 @@ Set to nil to disable cleanup."
     ("~/.bundle" . r)
     ("~/.cargo" . r)
     ("~/.config" . r)
-    ("~/.docker" . r)
+    ;; docker/buildx write state (activity files, plugin config) here,
+    ;; so a read-only bind breaks `docker build' and `docker compose'.
+    ("~/.docker" . w)
     ("~/.emacs.d" . r)
     ("~/.gitconfig" . r)
     ("~/.gitignore" . r)
@@ -103,6 +117,7 @@ Set to nil to disable cleanup."
     ("~/.pyenv" . r)
     ("~/.rustup" . r)
     ("~/.sdkman" . r)
+    ("~/bin" . r)
     ("~/dotfiles" . r)
     ("~/dev" . r)
 
@@ -114,7 +129,34 @@ Set to nil to disable cleanup."
   :type '(repeat file)
   :group 'agent-shell-utils)
 
-(defvar agent-shell-bwrap--previous-command-prefix nil)
+(defvar agent-shell-bwrap--previous-command-prefix nil
+  "Command prefix to restore when the sandbox modes are turned off.")
+
+(defvar agent-shell-bwrap--activating nil
+  "Non-nil while a sandbox mode is switching the other one off.")
+
+(defun agent-shell-bwrap--activate (self prefix)
+  "Install PREFIX as `agent-shell-command-prefix' for the SELF minor mode.
+
+When SELF is off, restore the prefix saved before any sandbox mode was
+enabled.  The sandbox modes are mutually exclusive, so turning SELF on
+disables the other one first; `agent-shell-bwrap--activating' keeps that
+switch from bouncing back and forth."
+  (unless agent-shell-bwrap--activating
+    (let ((agent-shell-bwrap--activating t))
+      (dolist (mode '(agent-shell-bwrap-mode agent-shell-island-mode))
+        (when (and (not (eq mode self))
+                   (boundp mode)
+                   (symbol-value mode))
+          (funcall mode -1)))))
+  (if (symbol-value self)
+      (progn
+        (setq agent-shell-bwrap--previous-command-prefix
+              agent-shell-command-prefix)
+        (setq agent-shell-command-prefix prefix))
+    (when (eq agent-shell-command-prefix prefix)
+      (setq agent-shell-command-prefix
+            agent-shell-bwrap--previous-command-prefix))))
 
 (defun agent-shell-bwrap--git-common-root (directory)
   "Return the Git common root for DIRECTORY, or DIRECTORY on failure."
@@ -175,20 +217,36 @@ Set to nil to disable cleanup."
               (message "Cleaning old temporary directory %s" path)
               (delete-directory path t))))))))
 
+(defun agent-shell-bwrap--mask-path (path)
+  "Return bwrap arguments that hide EXISTING socket file PATH."
+  (when (file-exists-p path)
+    (list "--ro-bind" "/dev/null" path)))
+
 ;;;###autoload
-(defun agent-shell-bwrap-command-prefix (_buffer)
-  "Return a command prefix for `agent-shell'.
+(defun agent-shell-bwrap-command-prefix (buffer)
+  "Return a command prefix for `agent-shell' BUFFER.
 
 The prefix contains a `systemd-run' wrapper when configured and available.
 When `agent-shell-bwrap-enabled' is non-nil and `bwrap' exists, the prefix
 also creates a bubblewrap filesystem view."
+  (agent-shell-bwrap--prefix buffer nil))
+
+;;;###autoload
+(defun agent-shell-island-command-prefix (buffer)
+  "Like `agent-shell-bwrap-command-prefix' for BUFFER, but an offline island."
+  (agent-shell-bwrap--prefix buffer t))
+
+(defun agent-shell-bwrap--prefix (_buffer no-network)
+  "Return the systemd plus bwrap prefix, isolating the network if NO-NETWORK."
   (let ((prefix (agent-shell-bwrap--systemd-prefix)))
     (if (not (and (executable-find "bwrap" t) agent-shell-bwrap-enabled))
         prefix
       (agent-shell-bwrap--cleanup-temp-dirs)
       (append
        prefix
-       `("bwrap" "--die-with-parent" "--new-session"
+       `(,"bwrap" "--die-with-parent" "--new-session"
+         "--not-a-security-boundary"
+         ,@(when no-network (list "--unshare-pid" "--unshare-net"))
          "--ro-bind" "/" "/"
          "--tmpfs" "/tmp"
          "--tmpfs" ,(getenv "HOME"))
@@ -203,12 +261,22 @@ also creates a bubblewrap filesystem view."
                           ((eq m 'w) (list "--bind" (file-truename p) p))
                           ((eq m 'r) (list "--ro-bind" (file-truename p) p))
                           (t (list "--tmpfs" p)))))))
-       (mapcan
-        (lambda (e)
-          (if-let ((p (getenv e)))
-              `("--setenv" ,e ,p)
-            '()))
-        '("HTTP_PROXY" "HTTPS_PROXY" "NO_PROXY"))
+       (unless no-network
+         (mapcan
+          (lambda (e)
+            (if-let ((p (getenv e)))
+                `("--setenv" ,e ,p)
+              '()))
+          '("HTTP_PROXY" "HTTPS_PROXY" "NO_PROXY")))
+       ;; Unix sockets keep working across `--unshare-net', and both
+       ;; daemons run outside every namespace this prefix sets up.
+       (when no-network
+         (let ((runtime (or (getenv "XDG_RUNTIME_DIR") "/run/user/1000")))
+           (mapcan #'agent-shell-bwrap--mask-path
+                   (list "/var/run/docker.sock" "/run/docker.sock"
+                         (expand-file-name "docker.sock" runtime)
+                         "/run/podman/podman.sock"
+                         (expand-file-name "podman/podman.sock" runtime)))))
        `("--proc" "/proc"
          "--dev" "/dev"
          "--chdir" ,default-directory
@@ -219,21 +287,33 @@ also creates a bubblewrap filesystem view."
          "--")))))
 
 ;;;###autoload
+(define-minor-mode agent-shell-island-mode
+  "Use `agent-shell-island-command-prefix' for `agent-shell' commands.
+
+This is `agent-shell-bwrap-mode' plus private process and network
+namespaces, so `agent-shell' processes get no network access at all and
+cannot see or signal processes outside their own sandbox.  The sandbox
+modes are mutually exclusive: enabling this one turns off
+`agent-shell-bwrap-mode', and disabling it restores whichever prefix was
+active before the sandbox modes."
+  :global t
+  :lighter " AS-Island"
+  :group 'agent-shell-utils
+  (agent-shell-bwrap--activate
+   'agent-shell-island-mode #'agent-shell-island-command-prefix))
+
+;;;###autoload
 (define-minor-mode agent-shell-bwrap-mode
-  "Use `agent-shell-bwrap-command-prefix' for `agent-shell' commands."
+  "Use `agent-shell-bwrap-command-prefix' for `agent-shell' commands.
+
+The sandbox modes are mutually exclusive: enabling this one turns off
+`agent-shell-island-mode', and disabling it restores whichever prefix was
+active before the sandbox modes."
   :global t
   :lighter " AS-Bwrap"
   :group 'agent-shell-utils
-  (if agent-shell-bwrap-mode
-      (progn
-        (setq agent-shell-bwrap--previous-command-prefix
-              agent-shell-command-prefix)
-        (setq agent-shell-command-prefix
-              #'agent-shell-bwrap-command-prefix))
-    (when (eq agent-shell-command-prefix
-              #'agent-shell-bwrap-command-prefix)
-      (setq agent-shell-command-prefix
-            agent-shell-bwrap--previous-command-prefix))))
+  (agent-shell-bwrap--activate
+   'agent-shell-bwrap-mode #'agent-shell-bwrap-command-prefix))
 
 (provide 'agent-shell-bwrap)
 
