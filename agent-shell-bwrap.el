@@ -163,14 +163,13 @@ switch from bouncing back and forth."
   (let ((default-directory
          (file-name-as-directory (expand-file-name directory))))
     (with-temp-buffer
-      (if (zerop (process-file "git" nil t nil "rev-parse" "--git-common-dir"))
-          (let ((gitdir (string-trim (buffer-string))))
-            (if (string-empty-p gitdir)
-                directory
-              (file-name-directory
-               (directory-file-name
-                (expand-file-name gitdir default-directory)))))
-        directory))))
+      (if (not (zerop (process-file "git" nil t nil "rev-parse" "--git-common-dir")))
+          directory
+        (let ((gitdir (string-trim (buffer-string))))
+          (if (string-empty-p gitdir)
+              directory
+            (file-name-as-directory
+             (expand-file-name gitdir default-directory))))))))
 
 (defun agent-shell-bwrap--memory-limit ()
   "Return the systemd memory limit string, or nil when unavailable."
@@ -236,9 +235,14 @@ also creates a bubblewrap filesystem view."
   "Like `agent-shell-bwrap-command-prefix' for BUFFER, but an offline island."
   (agent-shell-bwrap--prefix buffer t))
 
-(defun agent-shell-bwrap--prefix (_buffer no-network)
+(defun agent-shell-bwrap--prefix (buffer no-network)
   "Return the systemd plus bwrap prefix, isolating the network if NO-NETWORK."
-  (let ((prefix (agent-shell-bwrap--systemd-prefix)))
+  (let ((default-directory
+         (file-name-as-directory
+          (or (and (buffer-live-p buffer)
+                   (buffer-local-value 'default-directory buffer))
+              default-directory)))
+        (prefix (agent-shell-bwrap--systemd-prefix)))
     (if (not (and (executable-find "bwrap" t) agent-shell-bwrap-enabled))
         prefix
       (agent-shell-bwrap--cleanup-temp-dirs)
@@ -251,7 +255,10 @@ also creates a bubblewrap filesystem view."
          "--tmpfs" "/tmp"
          "--tmpfs" ,(getenv "HOME"))
        (thread-last
-         (seq-map (lambda (e) (cons (expand-file-name (car e)) (cdr e))) agent-shell-bwrap-dirs)
+         (append
+          (seq-map (lambda (e) (cons (expand-file-name (car e)) (cdr e)))
+                   agent-shell-bwrap-dirs)
+          (list (cons (agent-shell-bwrap--git-common-root default-directory) 'w)))
          (seq-sort (lambda (e1 e2) (string-lessp (car e1) (car e2))))
          (seq-filter (lambda (e) (file-exists-p (car e))))
          (seq-mapcat (lambda (e)
