@@ -28,6 +28,10 @@
 ;; cannot be honoured should degrade the sandbox instead of breaking
 ;; the agent shell.
 
+;; Shells whose `default-directory' is remote (TRAMP) get no prefix at
+;; all: their agent is spawned on the other machine, where neither
+;; `systemd-run' --user nor `bwrap' exists in that user's session.
+
 ;;; Code:
 
 (require 'agent-shell)
@@ -221,19 +225,31 @@ switch from bouncing back and forth."
   (when (file-exists-p path)
     (list "--ro-bind" "/dev/null" path)))
 
+(defun agent-shell-bwrap--remote-buffer-p (buffer)
+  "Whether BUFFER visits a remote (TRAMP) directory.
+
+The sandbox wraps the process Emacs spawns on this machine, so it cannot
+wrap one spawned through TRAMP."
+  (and (buffer-live-p buffer)
+       (file-remote-p (buffer-local-value 'default-directory buffer))))
+
 ;;;###autoload
 (defun agent-shell-bwrap-command-prefix (buffer)
   "Return a command prefix for `agent-shell' BUFFER.
 
 The prefix contains a `systemd-run' wrapper when configured and available.
 When `agent-shell-bwrap-enabled' is non-nil and `bwrap' exists, the prefix
-also creates a bubblewrap filesystem view."
-  (agent-shell-bwrap--prefix buffer nil))
+also creates a bubblewrap filesystem view.
+
+Remote buffers get no prefix, see `agent-shell-bwrap--remote-buffer-p'."
+  (unless (agent-shell-bwrap--remote-buffer-p buffer)
+    (agent-shell-bwrap--prefix buffer nil)))
 
 ;;;###autoload
 (defun agent-shell-island-command-prefix (buffer)
   "Like `agent-shell-bwrap-command-prefix' for BUFFER, but an offline island."
-  (agent-shell-bwrap--prefix buffer t))
+  (unless (agent-shell-bwrap--remote-buffer-p buffer)
+    (agent-shell-bwrap--prefix buffer t)))
 
 (defun agent-shell-bwrap--prefix (buffer no-network)
   "Return the systemd plus bwrap prefix, isolating the network if NO-NETWORK."
