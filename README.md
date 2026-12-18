@@ -315,8 +315,10 @@ Useful options:
 
 ## Agent Shell Dashboard
 
-A simple dashboard tailored to tracking agent-shells across worktrees and
-common directories and associating them with Jira issues and Bitbucket PRs.
+A simple dashboard that tracks agent-shells across worktrees and common
+directories.  Local state only: status icon, folder and title columns, plus
+`RET' to visit or start, `r' to resume the latest session, `R' to rename, `g'
+to refresh and `D' to delete a worktree.
 
 ## Minimal Setup
 
