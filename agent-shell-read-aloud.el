@@ -49,7 +49,7 @@ off, so the newest turn wins."
     (when (process-live-p agent-shell-read-aloud--speak-process)
       (delete-process agent-shell-read-aloud--speak-process))
     (setq agent-shell-read-aloud--speak-process
-          (start-process "agent-shell-read-aloud" nil program text)))
+          (start-process "agent-shell-read-aloud" nil program text))))
 
 (defvar-local agent-shell-read-aloud--utterance nil
   "Agent message chunks accumulated for the current turn.")
