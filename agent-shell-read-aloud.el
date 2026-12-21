@@ -13,10 +13,11 @@
 ;;; Commentary:
 
 ;; `agent-shell-read-aloud-mode' speaks an agent's response when its turn
-;; ends, using spd-say or espeak-ng.  Interacting with the buffer while
-;; the agent works cancels the read-aloud: once point has moved away from
-;; the submitted prompt (typing, editing, moving the cursor, dictating
-;; again), the response is no longer spoken.
+;; ends, using espeak-ng directly (the Speech Dispatcher daemon that
+;; spd-say needs has proven flaky here).  Interacting with the buffer
+;; while the agent works cancels the read-aloud: once point has moved
+;; away from the submitted prompt (typing, editing, moving the cursor,
+;; dictating again), the response is no longer spoken.
 
 ;;; Code:
 
@@ -34,11 +35,21 @@
   :type '(choice (const :tag "Nothing" nil) function)
   :group 'agent-shell-read-aloud)
 
+(defvar-local agent-shell-read-aloud--speak-process nil
+  "The espeak-ng process currently speaking, so a new turn can interrupt.")
+
 (defun agent-shell-read-aloud--default-speak (text)
-  "Have TEXT read aloud without blocking Emacs."
-  (when-let* ((program (or (executable-find "spd-say")
-                           (executable-find "espeak-ng"))))
-    (start-process "agent-shell-read-aloud" nil program text)))
+  "Have TEXT read aloud without blocking Emacs.
+
+Speaks with espeak-ng directly; a response still being spoken is cut
+off, so the newest turn wins."
+  (when-let* ((program (or (executable-find "espeak-ng")
+                           (executable-find "espeak")
+                           (executable-find "spd-say"))))
+    (when (process-live-p agent-shell-read-aloud--speak-process)
+      (delete-process agent-shell-read-aloud--speak-process))
+    (setq agent-shell-read-aloud--speak-process
+          (start-process "agent-shell-read-aloud" nil program text)))
 
 (defvar-local agent-shell-read-aloud--utterance nil
   "Agent message chunks accumulated for the current turn.")
