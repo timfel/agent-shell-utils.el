@@ -15,6 +15,8 @@ The package is split into separately loadable features:
   rules, retry after rate limits, and force an idle prompt-ready state.
 - `agent-shell-jira.el`: Integration with jira.el to launch agents to investigate
   issues.
+- `agent-shell-read-aloud.el`: speak an agent's response when its turn
+  ends, cancelled by interacting with the buffer meanwhile.
 
 All customization lives under the `agent-shell-utils` Custom group.
 

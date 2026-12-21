@@ -1,0 +1,103 @@
+;;; agent-shell-read-aloud.el --- Speak the agent's turn-end responses -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Tim Felgentreff
+
+;; Author: Tim Felgentreff
+;; URL: https://github.com/timfel/agent-shell-utils
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1") (agent-shell "0.55.1"))
+;; Keywords: tools, convenience
+
+;; This file is not part of GNU Emacs.
+
+;;; Commentary:
+
+;; `agent-shell-read-aloud-mode' speaks an agent's response when its turn
+;; ends, using spd-say or espeak-ng.  Interacting with the buffer while
+;; the agent works cancels the read-aloud: once point has moved away from
+;; the submitted prompt (typing, editing, moving the cursor, dictating
+;; again), the response is no longer spoken.
+
+;;; Code:
+
+(require 'agent-shell)
+(require 'agent-shell-utils)
+
+(defgroup agent-shell-read-aloud nil
+  "Read agent responses aloud at turn end."
+  :group 'agent-shell-utils
+  :prefix "agent-shell-read-aloud-")
+
+(defcustom agent-shell-read-aloud-speak-function
+  #'agent-shell-read-aloud--default-speak
+  "Function that speaks TEXT, or nil to say nothing."
+  :type '(choice (const :tag "Nothing" nil) function)
+  :group 'agent-shell-read-aloud)
+
+(defun agent-shell-read-aloud--default-speak (text)
+  "Have TEXT read aloud without blocking Emacs."
+  (when-let* ((program (or (executable-find "spd-say")
+                           (executable-find "espeak-ng"))))
+    (start-process "agent-shell-read-aloud" nil program text)))
+
+(defvar-local agent-shell-read-aloud--utterance nil
+  "Agent message chunks accumulated for the current turn.")
+(defvar-local agent-shell-read-aloud--anchor nil
+  "Point of the submitted prompt, or nil once the buffer was touched.")
+(defvar-local agent-shell-read-aloud--subscription nil
+  "Event subscription token while the mode is on.")
+
+(defun agent-shell-read-aloud--on-event (event)
+  "Accumulate the agent's response and speak it when the turn ends."
+  (pcase (map-elt event :event)
+    ('agent-message-chunk
+     (when-let* ((chunk (map-elt event :text-chunk)))
+       (setq agent-shell-read-aloud--utterance
+             (concat agent-shell-read-aloud--utterance chunk))))
+    ('input-submitted
+     (setq agent-shell-read-aloud--utterance nil
+           agent-shell-read-aloud--anchor (point)))
+    ('turn-complete
+     (when (and agent-shell-read-aloud--anchor
+                (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
+                (functionp agent-shell-read-aloud-speak-function))
+       (when-let* ((text (string-trim agent-shell-read-aloud--utterance)))
+         (funcall agent-shell-read-aloud-speak-function text)))
+     ;; however the turn ended, the accumulated response is spent
+     (setq agent-shell-read-aloud--utterance nil
+           agent-shell-read-aloud--anchor nil))))
+
+(defun agent-shell-read-aloud--cancel-on-move ()
+  "Drop the response to be spoken once point moves away from the prompt."
+  (when (and agent-shell-read-aloud--anchor
+             (not (= agent-shell-read-aloud--anchor (point))))
+    (setq agent-shell-read-aloud--anchor nil)))
+
+;;;###autoload
+(define-minor-mode agent-shell-read-aloud-mode
+  "Read the agent's turn-end responses aloud.
+
+The response is spoken with `agent-shell-read-aloud-speak-function'
+(spd-say or espeak-ng by default) when the turn ends.  Interacting with
+the buffer while the agent works cancels it: once point has moved away
+from the submitted prompt, the response is no longer spoken."
+  :lighter " 🔊"
+  :group 'agent-shell-read-aloud
+  (if agent-shell-read-aloud-mode
+      (let ((buffer (current-buffer)))
+        (setq-local agent-shell-read-aloud--subscription
+                    (agent-shell-subscribe-to
+                     :shell-buffer buffer
+                     :on-event (lambda (event)
+                                 (when (buffer-live-p buffer)
+                                   (with-current-buffer buffer
+                                     (agent-shell-read-aloud--on-event event))))))
+        (add-hook 'post-command-hook
+                  #'agent-shell-read-aloud--cancel-on-move nil t))
+    (when agent-shell-read-aloud--subscription
+      (agent-shell-unsubscribe :subscription agent-shell-read-aloud--subscription)
+      (setq-local agent-shell-read-aloud--subscription nil))
+    (remove-hook 'post-command-hook #'agent-shell-read-aloud--cancel-on-move t)))
+
+(provide 'agent-shell-read-aloud)
+;;; agent-shell-read-aloud.el ends here
