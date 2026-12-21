@@ -48,11 +48,13 @@ off, so the newest turn wins."
                            (executable-find "spd-say"))))
     (when (process-live-p agent-shell-read-aloud--speak-process)
       (delete-process agent-shell-read-aloud--speak-process))
-    (setq agent-shell-read-aloud--speak-process
-          (start-process "agent-shell-read-aloud" nil program text))))
+    (setq-local agent-shell-read-aloud--speak-process
+                (start-process "agent-shell-read-aloud" nil program text))))
 
 (defvar-local agent-shell-read-aloud--utterance nil
   "Agent message chunks accumulated for the current turn.")
+(defvar-local agent-shell-read-aloud--last nil
+  "The most recent response text, for `agent-shell-read-aloud-repeat-last'.")
 (defvar-local agent-shell-read-aloud--anchor nil
   "Point of the submitted prompt, or nil once the buffer was touched.")
 (defvar-local agent-shell-read-aloud--subscription nil
@@ -63,29 +65,29 @@ off, so the newest turn wins."
   (pcase (map-elt event :event)
     ('agent-message-chunk
      (when-let* ((chunk (map-nested-elt event '(:data :text-chunk))))
-       (setq agent-shell-read-aloud--utterance
-             (concat agent-shell-read-aloud--utterance chunk))))
+       (setq-local agent-shell-read-aloud--utterance
+                   (concat agent-shell-read-aloud--utterance chunk))))
     ('input-submitted
-     (setq agent-shell-read-aloud--utterance nil
-           agent-shell-read-aloud--anchor (point)))
+     (setq-local agent-shell-read-aloud--utterance nil
+                 agent-shell-read-aloud--anchor (point)))
     ('turn-complete
      ;; however the turn ended, the accumulated response is spent, even
      ;; if speaking it errors
      (unwind-protect
-         (when (and agent-shell-read-aloud--anchor
-                    agent-shell-read-aloud--utterance
-                    (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
-                    (functionp agent-shell-read-aloud-speak-function))
-           (when-let* ((text (string-trim agent-shell-read-aloud--utterance)))
-             (funcall agent-shell-read-aloud-speak-function text)))
-       (setq agent-shell-read-aloud--utterance nil
-             agent-shell-read-aloud--anchor nil)))))
+         (when (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
+           (when-let* ((text (string-trim (or agent-shell-read-aloud--utterance ""))))
+             (setq-local agent-shell-read-aloud--last text)
+             (when (and agent-shell-read-aloud--anchor
+                        (functionp agent-shell-read-aloud-speak-function))
+               (funcall agent-shell-read-aloud-speak-function text))))
+       (setq-local agent-shell-read-aloud--utterance nil
+                   agent-shell-read-aloud--anchor nil)))))
 
 (defun agent-shell-read-aloud--cancel-on-move ()
   "Drop the response to be spoken once point moves away from the prompt."
   (when (and agent-shell-read-aloud--anchor
              (not (= agent-shell-read-aloud--anchor (point))))
-    (setq agent-shell-read-aloud--anchor nil)))
+    (setq-local agent-shell-read-aloud--anchor nil)))
 
 ;;;###autoload
 (define-minor-mode agent-shell-read-aloud-mode
@@ -112,6 +114,23 @@ from the submitted prompt, the response is no longer spoken."
       (agent-shell-unsubscribe :subscription agent-shell-read-aloud--subscription)
       (setq-local agent-shell-read-aloud--subscription nil))
     (remove-hook 'post-command-hook #'agent-shell-read-aloud--cancel-on-move t)))
+
+;;;###autoload
+(defun agent-shell-read-aloud-repeat-last ()
+  "Speak the most recent agent response again.
+
+Speaks what is currently accumulating, else the response of the last
+finished turn: a test helper for the audio path that needs no fresh
+turn."
+  (interactive)
+  (let ((text (string-trim (or agent-shell-read-aloud--utterance
+                               agent-shell-read-aloud--last
+                               ""))))
+    (if (string-empty-p text)
+        (user-error "No agent response seen in this buffer yet")
+      (funcall (or agent-shell-read-aloud-speak-function
+                   #'agent-shell-read-aloud--default-speak)
+               text))))
 
 (provide 'agent-shell-read-aloud)
 ;;; agent-shell-read-aloud.el ends here
