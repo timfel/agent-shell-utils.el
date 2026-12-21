@@ -51,21 +51,24 @@
   "Accumulate the agent's response and speak it when the turn ends."
   (pcase (map-elt event :event)
     ('agent-message-chunk
-     (when-let* ((chunk (map-elt event :text-chunk)))
+     (when-let* ((chunk (map-nested-elt event '(:data :text-chunk))))
        (setq agent-shell-read-aloud--utterance
              (concat agent-shell-read-aloud--utterance chunk))))
     ('input-submitted
      (setq agent-shell-read-aloud--utterance nil
            agent-shell-read-aloud--anchor (point)))
     ('turn-complete
-     (when (and agent-shell-read-aloud--anchor
-                (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
-                (functionp agent-shell-read-aloud-speak-function))
-       (when-let* ((text (string-trim agent-shell-read-aloud--utterance)))
-         (funcall agent-shell-read-aloud-speak-function text)))
-     ;; however the turn ended, the accumulated response is spent
-     (setq agent-shell-read-aloud--utterance nil
-           agent-shell-read-aloud--anchor nil))))
+     ;; however the turn ended, the accumulated response is spent, even
+     ;; if speaking it errors
+     (unwind-protect
+         (when (and agent-shell-read-aloud--anchor
+                    agent-shell-read-aloud--utterance
+                    (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
+                    (functionp agent-shell-read-aloud-speak-function))
+           (when-let* ((text (string-trim agent-shell-read-aloud--utterance)))
+             (funcall agent-shell-read-aloud-speak-function text)))
+       (setq agent-shell-read-aloud--utterance nil
+             agent-shell-read-aloud--anchor nil)))))
 
 (defun agent-shell-read-aloud--cancel-on-move ()
   "Drop the response to be spoken once point moves away from the prompt."
